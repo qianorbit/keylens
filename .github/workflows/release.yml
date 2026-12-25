@@ -103,7 +103,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'clang 16+ is required' }
           lld-link --version
           if ($LASTEXITCODE -ne 0) { throw 'lld-link is required' }
-          cl /Bv
+          $source = Join-Path $env:RUNNER_TEMP 'toolchain-check.c'
+          $object = Join-Path $env:RUNNER_TEMP 'toolchain-check.obj'
+          @('#include <windows.h>', 'int main(void) { return 0; }') | Set-Content -Path $source -Encoding ascii
+          cl /Bv /nologo /c $source "/Fo$object"
           if ($LASTEXITCODE -ne 0) { throw 'MSVC compiler and SDK are required' }
       - name: Install pinned Blood compiler
         shell: bash
