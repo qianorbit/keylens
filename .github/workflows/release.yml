@@ -61,12 +61,12 @@ jobs:
       matrix:
         include:
           - id: macos-arm64
-            runner: macos-15
+            runner: macos-26
             platform_tag: macosx_15_0_arm64
             blood_target: aarch64-apple-darwin
             deployment: '15.0'
           - id: macos-x64-cross
-            runner: macos-15
+            runner: macos-26
             platform_tag: macosx_15_0_x86_64
             blood_target: x86_64-apple-darwin
             deployment: '15.0'
