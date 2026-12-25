@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install supported clang and confirm version
         run: |
-          dnf install -y clang
+          dnf --disablerepo=epel install -y clang
           clang --version
           clang --version | grep -E 'clang version (1[6-9]|[2-9][0-9])\.'
       - name: Install pinned Blood compiler
