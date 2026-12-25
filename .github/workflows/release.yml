@@ -84,6 +84,17 @@ jobs:
       - name: Activate MSVC build environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
+      - name: Install LLVM for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM installation failed' }
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path (Join-Path $llvmBin 'clang.exe')) -or -not (Test-Path (Join-Path $llvmBin 'lld-link.exe'))) {
+            throw 'LLVM installation did not provide clang and lld-link'
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Verify Windows native toolchain
         if: runner.os == 'Windows'
         shell: pwsh
