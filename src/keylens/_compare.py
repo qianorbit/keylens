@@ -1,0 +1,191 @@
+"""keylens._compare - display/default/str group comparison on top of _native.
+
+compare(cells, nleft, modes, max_examples) -> (summary, pairs, profiles)
+
+Takes the first three items of keylens._reader.read_inputs(...) plus a bounded,
+non-negative example cap. Reader group ids follow the reader convention: 0 =
+pandas null, positive ints = cross-table groups shared by the two files.
+
+Rules
+-----
+* display ids come from _native.labels: 0 = indeterminate, blanks get a unique
+  positive id per row, equal displays share one positive id.
+* each usable mode is shifted by +1 (the null group becomes id 1) so every mode
+  id is positive; display is the reference grouping.
+* FALSE_MATCH  = a pair equal in a mode but unequal in display -> diff(mode, display)
+* MISSED_MATCH = a pair equal in display but unequal in a mode -> diff(display, mode)
+* with both modes usable, the joint group J encodes (default_id, str_id) tuples
+  as positive ints: false union = FP(default) + FP(str) - FP(joint) and
+  missed union = diff(display, J); disabled modes contribute nothing and with
+  every mode disabled the top-level error counts are None.
+* matches include null-vs-null pairs; false/missed analysis only involves rows
+  with a determinable display (diff ignores rows whose id is 0).
+* excluded_rows counts the indeterminate rows (display id 0); blank-key rows
+  keep a unique display id and take part in the false-match analysis.
+"""
+from __future__ import annotations
+
+from . import _native
+
+__all__ = ["compare"]
+
+_MODE_NAMES = ("default", "str")
+_FALSE = "FALSE_MATCH"
+_MISSED = "MISSED_MATCH"
+
+
+def _joint_ids(a, b):
+    """Encode (a, b) tuples as positive ids, first-seen order (deterministic)."""
+    codes = {}
+    out = []
+    for x, y in zip(a, b):
+        key = (x, y)
+        code = codes.get(key)
+        if code is None:
+            code = len(codes) + 1
+            codes[key] = code
+        out.append(code)
+    return out
+
+
+def _null_matches(ids, counts):
+    """Row pairs whose cross-table id is 1 (the null group), from the per-row counts."""
+    for idx, value in enumerate(ids):
+        if value == 1:
+            left_count, right_count = counts[idx]
+            return left_count * right_count
+    return 0
+
+
+def compare(cells, nleft, modes, max_examples):
+    """Audit reader output; return (summary, pairs, profiles).
+
+    summary holds the public fields (without the read errors); pairs is the
+    deduplicated list of (code, i, j, modes) tuples with global cell indices and
+    at most max_examples entries per code; profiles maps each usable grouping
+    name to (ids, per-row counts) and only contains usable groupings.
+    """
+    if not isinstance(cells, (list, tuple)):
+        raise ValueError("cells must be a list, got %s" % type(cells).__name__)
+    cells = list(cells)
+    n = len(cells)
+    if isinstance(nleft, bool) or not isinstance(nleft, int):
+        raise ValueError("nleft must be an int, got %s" % type(nleft).__name__)
+    if not 0 <= nleft <= n:
+        raise ValueError("nleft %d is out of range for %d cells" % (nleft, n))
+    if isinstance(max_examples, bool) or not isinstance(max_examples, int) or max_examples < 0:
+        raise ValueError("max_examples must be a non-negative int, got %r" % (max_examples,))
+    if not isinstance(modes, dict):
+        raise ValueError("modes must be a dict, got %s" % type(modes).__name__)
+
+    display = _native.labels(cells)
+
+    positive = {}
+    for name in _MODE_NAMES:
+        raw = modes.get(name)
+        if raw is None:
+            continue
+        if not isinstance(raw, (list, tuple)) or len(raw) != n:
+            raise ValueError("modes[%r] must be a list of %d ids, got %s"
+                             % (name, n, type(raw).__name__))
+        for idx, value in enumerate(raw):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("modes[%r][%d] must be a non-negative int, got %r"
+                                 % (name, idx, value))
+        positive[name] = [value + 1 for value in raw]
+    available = [name for name in _MODE_NAMES if name in positive]
+
+    group_stats = {"display": _native.stats(display, nleft)}
+    for name in available:
+        group_stats[name] = _native.stats(positive[name], nleft)
+
+    profiles = {"display": (display, group_stats["display"]["counts"])}
+    for name in available:
+        profiles[name] = (positive[name], group_stats[name]["counts"])
+
+    false_diff = {}
+    missed_diff = {}
+    for name in available:
+        false_diff[name] = _native.diff(positive[name], display, nleft, max_examples)
+        missed_diff[name] = _native.diff(display, positive[name], nleft, max_examples)
+
+    joint = None
+    if len(available) == 2:
+        joint = _joint_ids(positive[available[0]], positive[available[1]])
+        joint_false_total = _native.diff(joint, display, nleft, 0)[0]
+        joint_missed_total = _native.diff(display, joint, nleft, 0)[0]
+
+    if not available:
+        false_total = None
+        missed_total = None
+    elif joint is not None:
+        false_total = false_diff[available[0]][0] + false_diff[available[1]][0] - joint_false_total
+        missed_total = joint_missed_total
+    else:
+        only = available[0]
+        false_total = false_diff[only][0]
+        missed_total = missed_diff[only][0]
+
+    # only indeterminate rows are excluded; blank-key rows keep a unique display id
+    excluded = sum(1 for display_id in display if display_id == 0)
+
+    stats_display = group_stats["display"]
+    modes_summary = {
+        "display": {
+            "matches": stats_display["matches"],
+            "false_matches": 0,
+            "missed_matches": 0,
+            "null_matches": 0,
+            "extra_rows": stats_display["extra_rows"],
+            "duplicate_left": stats_display["duplicate_left"],
+            "duplicate_right": stats_display["duplicate_right"],
+        }
+    }
+    for name in available:
+        st = group_stats[name]
+        modes_summary[name] = {
+            "matches": st["matches"],
+            "false_matches": false_diff[name][0],
+            "missed_matches": missed_diff[name][0],
+            "null_matches": _null_matches(positive[name], st["counts"]),
+            "extra_rows": st["extra_rows"],
+            "duplicate_left": st["duplicate_left"],
+            "duplicate_right": st["duplicate_right"],
+        }
+
+    summary = {
+        "left_rows": nleft,
+        "right_rows": n - nleft,
+        "expected_pairs": stats_display["matches"],
+        "false_matches": false_total,
+        "missed_matches": missed_total,
+        "excluded_rows": excluded,
+        "modes": modes_summary,
+    }
+
+    false_pairs = []
+    seen = set()
+    for name in available:
+        for i, j in false_diff[name][1]:
+            if (i, j) in seen:
+                continue
+            seen.add((i, j))
+            if len(false_pairs) < max_examples:
+                pair_modes = [m for m in available
+                              if positive[m][i] == positive[m][j] and display[i] != display[j]]
+                false_pairs.append((_FALSE, i, j, pair_modes))
+
+    missed_pairs = []
+    seen = set()
+    for name in available:
+        for i, j in missed_diff[name][1]:
+            if (i, j) in seen:
+                continue
+            seen.add((i, j))
+            if len(missed_pairs) < max_examples:
+                pair_modes = [m for m in available
+                              if display[i] == display[j] and positive[m][i] != positive[m][j]]
+                missed_pairs.append((_MISSED, i, j, pair_modes))
+
+    pairs = false_pairs + missed_pairs
+    return summary, pairs, profiles

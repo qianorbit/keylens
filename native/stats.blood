@@ -1,0 +1,213 @@
+namespace keylens_native
+
+/// Two-sided id frequency statistics, single pass, O(rows).
+///
+/// `ids` holds the left rows first (count `nl`), then the right rows.
+/// Zero ids are skipped in the frequency table. A `Map` frequency table
+/// keeps this O(N) in the number of rows; row pairs are never expanded.
+///
+/// `out` must have length 4 + 2 * ids.len() (N = all input rows):
+///   out[0]                = matched row pairs, sum of left*right per id
+///   out[1]                = extra rows, sum of left*max(right-1, 0) per id
+///   out[2]                = left duplicate groups (ids seen twice or more on the left)
+///   out[3]                = right duplicate groups (ids seen twice or more on the right)
+///   out[4 + 2*i]          = left frequency of the group of row i
+///   out[4 + 2*i + 1]      = right frequency of the group of row i
+/// One [left, right] pair per original row in input order: repeated rows
+/// repeat their group's counts, and rows with id 0 get [0, 0].
+///
+/// Returns 0 on success, 1 when `nl` exceeds the row count or `out` has the
+/// wrong length.
+@export("keylens_stats_v1")
+pub fn keylens_stats_v1(ids: [u64], nl: u64, mut out: [u64]) -> i32 {
+    if nl > ids.len() {
+        return 1
+    }
+    let freqs = Map.new<u64, (u64, u64)>()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id != 0 {
+            let f = freqs.lookup(id) ?? (0, 0)
+            if i < nl {
+                freqs.insert(id, (f.0 + 1, f.1))
+            } else {
+                freqs.insert(id, (f.0, f.1 + 1))
+            }
+        }
+    }
+    if out.len() != 4 + 2 * ids.len() {
+        return 1
+    }
+    let pairs: u64 = 0
+    let extra: u64 = 0
+    let leftDup: u64 = 0
+    let rightDup: u64 = 0
+    let ks = freqs.keys_view()
+    for i in 0..ks.len() {
+        let f = freqs.lookup(ks[i]) ?? (0, 0)
+        pairs += f.0 * f.1
+        if f.1 > 1 {
+            extra += f.0 * (f.1 - 1)
+        }
+        if f.0 > 1 {
+            leftDup += 1
+        }
+        if f.1 > 1 {
+            rightDup += 1
+        }
+    }
+    out[0] = pairs
+    out[1] = extra
+    out[2] = leftDup
+    out[3] = rightDup
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id != 0 {
+            let f = freqs.lookup(id) ?? (0, 0)
+            out[4 + 2 * i] = f.0
+            out[4 + 2 * i + 1] = f.1
+        } else {
+            out[4 + 2 * i] = 0
+            out[4 + 2 * i + 1] = 0
+        }
+    }
+    0
+}
+
+test "mixed sides count pairs, extras and duplicates" {
+    let ids: Vec<u64> = [1, 2, 1, 3, 2, 1, 3, 3]
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 4, mut out) == 0
+    assert out[0] == 5
+    assert out[1] == 1
+    assert out[2] == 1
+    assert out[3] == 1
+    assert out[4] == 2
+    assert out[5] == 1
+    assert out[6] == 1
+    assert out[7] == 1
+    assert out[8] == 2
+    assert out[9] == 1
+    assert out[10] == 1
+    assert out[11] == 2
+    assert out[12] == 1
+    assert out[13] == 1
+    assert out[14] == 2
+    assert out[15] == 1
+    assert out[16] == 1
+    assert out[17] == 2
+    assert out[18] == 1
+    assert out[19] == 2
+}
+
+test "protocol example with zero rows repeated" {
+    let ids: Vec<u64> = [1, 0, 1, 1, 2]
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 3, mut out) == 0
+    assert out[0] == 2
+    assert out[1] == 0
+    assert out[2] == 1
+    assert out[3] == 0
+    assert out[4] == 2
+    assert out[5] == 1
+    assert out[6] == 0
+    assert out[7] == 0
+    assert out[8] == 2
+    assert out[9] == 1
+    assert out[10] == 2
+    assert out[11] == 1
+    assert out[12] == 0
+    assert out[13] == 1
+}
+
+test "skips zero ids in the frequency table" {
+    let ids: Vec<u64> = [0, 5, 0, 5, 7]
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 3, mut out) == 0
+    assert out[0] == 1
+    assert out[1] == 0
+    assert out[2] == 0
+    assert out[3] == 0
+    assert out[4] == 0
+    assert out[5] == 0
+    assert out[6] == 1
+    assert out[7] == 1
+    assert out[8] == 0
+    assert out[9] == 0
+    assert out[10] == 1
+    assert out[11] == 1
+    assert out[12] == 0
+    assert out[13] == 1
+}
+
+test "left rows only" {
+    let ids: Vec<u64> = [3, 3, 3]
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 3, mut out) == 0
+    assert out[0] == 0
+    assert out[1] == 0
+    assert out[2] == 1
+    assert out[3] == 0
+    assert out[4] == 3
+    assert out[5] == 0
+    assert out[6] == 3
+    assert out[7] == 0
+    assert out[8] == 3
+    assert out[9] == 0
+}
+
+test "right rows only" {
+    let ids: Vec<u64> = [1, 2]
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 0, mut out) == 0
+    assert out[0] == 0
+    assert out[1] == 0
+    assert out[2] == 0
+    assert out[3] == 0
+    assert out[4] == 0
+    assert out[5] == 1
+    assert out[6] == 0
+    assert out[7] == 1
+}
+
+test "same id repeated on both sides" {
+    let ids: Vec<u64> = [7, 7, 7, 7]
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 2, mut out) == 0
+    assert out[0] == 4
+    assert out[1] == 2
+    assert out[2] == 1
+    assert out[3] == 1
+    assert out[4] == 2
+    assert out[5] == 2
+    assert out[6] == 2
+    assert out[7] == 2
+    assert out[8] == 2
+    assert out[9] == 2
+    assert out[10] == 2
+    assert out[11] == 2
+}
+
+test "empty input needs four zero headers" {
+    let ids: Vec<u64> = []
+    let out: Vec<u64> = [0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 0, mut out) == 0
+    assert out[0] == 0
+    assert out[1] == 0
+    assert out[2] == 0
+    assert out[3] == 0
+}
+
+test "nl past the row count returns 1" {
+    let ids: Vec<u64> = [1, 2]
+    let out: Vec<u64> = [0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 3, mut out) == 1
+}
+
+test "wrong out length returns 1" {
+    let ids: Vec<u64> = [1, 1]
+    let short: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    let long: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert keylens_stats_v1(ids, 2, mut short) == 1
+    assert keylens_stats_v1(ids, 2, mut long) == 1
+}

@@ -1,0 +1,38 @@
+# Python 缓存与字节码
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 构建与打包产物
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# 原生编译产物（由 hatch_build.py 在临时目录生成）
+*.so
+*.dylib
+*.dll
+
+# Blood 编译器缓存
+.blood/
+
+# 虚拟环境
+.keylens-env/
+venv/
+.venv/
+env/
+
+# 测试与静态检查缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 本地临时内容
+*.tmp
+*.bak
+.tmp/
+tmp/

@@ -1,0 +1,36 @@
+name: PyPI publish (Trusted Publisher)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_publish:
+        description: Publish the already-built v0.0.1 release to PyPI
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: inputs.confirm_publish
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/keylens/
+    steps:
+      - name: Download previously verified release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.0.1 --repo "$GITHUB_REPOSITORY" --dir dist
+      - name: Validate exact release contents
+        run: |
+          test -f dist/keylens-0.0.1.tar.gz
+          ls dist/keylens-0.0.1-*.whl >/dev/null
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          mkdir ../packages
+          cp keylens-0.0.1-*.whl keylens-0.0.1.tar.gz ../packages/
+      - name: Publish using OIDC Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/

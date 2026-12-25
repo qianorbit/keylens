@@ -1,0 +1,269 @@
+namespace keylens_native
+
+/// keylens_diff_v1: merged rows are [a | b]; nl is the left row count.
+/// Counts left/right row pairs with equal `a` but different `b` (rows with a
+/// zero id on either side are ignored), and records up to K example pairs.
+/// out layout: [totalPairs, exampleCount, i0, j0, i1, j1, ...] with
+/// 0 <= i < nl <= j < N (global indices). K = (out.len() - 2) / 2.
+/// Algorithm: O(N) hashing. Right rows are bucketed by a, then by (a, b);
+/// the total is accumulated per left row as rights(a) - rights(a, b); examples
+/// walk group buckets, skipping the bucket equal to the left row's b, and only
+/// while the example budget is not exhausted (no full pair expansion).
+/// Return codes: 0 ok; 1 a/b length mismatch; 2 nl out of range; 3 out too
+/// small; 4 an id exceeds 2^32-1.
+@export("keylens_diff_v1")
+pub fn keylens_diff_v1(a: [u64], b: [u64], nl: u64, mut out: [u64]) -> i32 {
+    let n = a.len()
+    if b.len() != n { return 1 }
+    if nl > n { return 2 }
+    if out.len() < 2 { return 3 }
+    let maxId: u64 = 4294967295
+    for i in 0..n {
+        if a[i] > maxId || b[i] > maxId { return 4 }
+    }
+
+    // Bucket valid right rows: group by a, bucket by (a, b).
+    let gidOfA = Map.new<u64, u64>()
+    let bidOfKey = Map.new<u64, u64>()
+    let gbuckets = Vec.new<Vec<u64>>()
+    let buckets = Vec.new<Vec<u64>>()
+    let bval = Vec.new<u64>()
+    let gtot = Vec.new<u64>()
+
+    for j in nl..n {
+        let A = a[j]
+        let B = b[j]
+        if A == 0 || B == 0 { continue }
+        let key = (A << 32) | B
+        let gid = match gidOfA.lookup(A) {
+            .Some(g) => g,
+            .None => {
+                let g = gbuckets.len()
+                gbuckets.push(Vec.new<u64>())
+                gtot.push(0)
+                gidOfA.insert(A, g)
+                g
+            }
+        }
+        let bid = match bidOfKey.lookup(key) {
+            .Some(x) => x,
+            .None => {
+                let x = buckets.len()
+                buckets.push(Vec.new<u64>())
+                bval.push(B)
+                bidOfKey.insert(key, x)
+                gbuckets[gid].push(x)
+                x
+            }
+        }
+        buckets[bid].push(j)
+        gtot[gid] = gtot[gid] + 1
+    }
+
+    // Exact total: per valid left row, rights sharing its a minus those also
+    // sharing its b. Aggregation only; pairs are never expanded here.
+    let total: u64 = 0
+    for i in 0..nl {
+        let A = a[i]
+        let B = b[i]
+        if A == 0 || B == 0 { continue }
+        if gidOfA.lookup(A) is .Some(gid) {
+            let pairs = gtot[gid]
+            let key = (A << 32) | B
+            if bidOfKey.lookup(key) is .Some(bid) {
+                pairs = pairs - buckets[bid].len()
+            }
+            total = total + pairs
+        }
+    }
+    out[0] = total
+
+    // Examples: at most need = min(K, total) distinct valid pairs; a group's
+    // buckets are visited in order, the bucket equal to the left b is skipped.
+    let k = (out.len() - 2) / 2
+    let need = if k < total { k } else { total }
+    let emitted: u64 = 0
+    for i in 0..nl {
+        if emitted >= need { break }
+        let A = a[i]
+        let B = b[i]
+        if A == 0 || B == 0 { continue }
+        if gidOfA.lookup(A) is .Some(gid) {
+            for bid in gbuckets[gid] {
+                if emitted >= need { break }
+                if bval[bid] == B { continue }
+                for j in buckets[bid] {
+                    if emitted >= need { break }
+                    out[2 + 2 * emitted] = i
+                    out[3 + 2 * emitted] = j
+                    emitted = emitted + 1
+                }
+            }
+        }
+    }
+    out[1] = emitted
+    0
+}
+
+test "diff empty input" {
+    let a = Vec.new<u64>()
+    let b = Vec.new<u64>()
+    let out = Vec.new<u64>()
+    out.push(0)
+    out.push(0)
+    let rc = keylens_diff_v1(a, b, 0, mut out)
+    assert rc == 0
+    assert out[0] == 0
+    assert out[1] == 0
+}
+
+test "diff basic pairs" {
+    // a=[1,2,1,0,3,2] b=[5,7,6,9,3,8] nl=3; only (i=1, j=5) has equal a, diff b.
+    let a = Vec.new<u64>()
+    a.push(1)
+    a.push(2)
+    a.push(1)
+    a.push(0)
+    a.push(3)
+    a.push(2)
+    let b = Vec.new<u64>()
+    b.push(5)
+    b.push(7)
+    b.push(6)
+    b.push(9)
+    b.push(3)
+    b.push(8)
+    let out = Vec.new<u64>()
+    for _ in 0..8 { out.push(0) }
+    let rc = keylens_diff_v1(a, b, 3, mut out)
+    assert rc == 0
+    assert out[0] == 1
+    assert out[1] == 1
+    assert out[2] == 1
+    assert out[3] == 5
+}
+
+test "diff same a different b" {
+    // a=[1,1,1,1] b=[1,2,1,2] nl=2 -> total 2, examples (0,3) and (1,2).
+    let a = Vec.new<u64>()
+    for _ in 0..4 { a.push(1) }
+    let b = Vec.new<u64>()
+    b.push(1)
+    b.push(2)
+    b.push(1)
+    b.push(2)
+    let out = Vec.new<u64>()
+    for _ in 0..8 { out.push(0) }
+    let rc = keylens_diff_v1(a, b, 2, mut out)
+    assert rc == 0
+    assert out[0] == 2
+    assert out[1] == 2
+    assert out[2] == 0
+    assert out[3] == 3
+    assert out[4] == 1
+    assert out[5] == 2
+}
+
+test "diff duplicates and zero ids" {
+    // a=[5,5,6,5,6,7,0,6] b=[1,2,1,3,2,7,5,1] nl=4 -> only pair (2,4).
+    let a = Vec.new<u64>()
+    a.push(5)
+    a.push(5)
+    a.push(6)
+    a.push(5)
+    a.push(6)
+    a.push(7)
+    a.push(0)
+    a.push(6)
+    let b = Vec.new<u64>()
+    b.push(1)
+    b.push(2)
+    b.push(1)
+    b.push(3)
+    b.push(2)
+    b.push(7)
+    b.push(5)
+    b.push(1)
+    let out = Vec.new<u64>()
+    for _ in 0..8 { out.push(0) }
+    let rc = keylens_diff_v1(a, b, 4, mut out)
+    assert rc == 0
+    assert out[0] == 1
+    assert out[1] == 1
+    assert out[2] == 2
+    assert out[3] == 4
+}
+
+test "diff caps examples" {
+    // a=[1,1,1,1] b=[1,2,3,4] nl=2 -> total 4 but K=2 caps examples at 2.
+    let a = Vec.new<u64>()
+    for _ in 0..4 { a.push(1) }
+    let b = Vec.new<u64>()
+    b.push(1)
+    b.push(2)
+    b.push(3)
+    b.push(4)
+    let out = Vec.new<u64>()
+    for _ in 0..6 { out.push(0) }
+    let rc = keylens_diff_v1(a, b, 2, mut out)
+    assert rc == 0
+    assert out[0] == 4
+    assert out[1] == 2
+    assert out[2] == 0
+    assert out[3] == 2
+}
+
+test "diff stats only buffer" {
+    // out len 2 -> K=0 -> total only, no examples.
+    let a = Vec.new<u64>()
+    a.push(1)
+    a.push(1)
+    let b = Vec.new<u64>()
+    b.push(1)
+    b.push(2)
+    let out = Vec.new<u64>()
+    out.push(0)
+    out.push(0)
+    let rc = keylens_diff_v1(a, b, 1, mut out)
+    assert rc == 0
+    assert out[0] == 1
+    assert out[1] == 0
+}
+
+test "diff no right rows" {
+    let a = Vec.new<u64>()
+    a.push(1)
+    a.push(2)
+    let b = Vec.new<u64>()
+    b.push(3)
+    b.push(4)
+    let out = Vec.new<u64>()
+    for _ in 0..4 { out.push(0) }
+    let rc = keylens_diff_v1(a, b, 2, mut out)
+    assert rc == 0
+    assert out[0] == 0
+    assert out[1] == 0
+}
+
+test "diff invalid args" {
+    let a = Vec.new<u64>()
+    a.push(1)
+    let b = Vec.new<u64>()
+    let out = Vec.new<u64>()
+    for _ in 0..4 { out.push(0) }
+    assert keylens_diff_v1(a, b, 0, mut out) == 1
+    assert keylens_diff_v1(a, a, 5, mut out) == 2
+    let out2 = Vec.new<u64>()
+    out2.push(0)
+    assert keylens_diff_v1(a, a, 1, mut out2) == 3
+    let a2 = Vec.new<u64>()
+    a2.push(4294967296)
+    let b2 = Vec.new<u64>()
+    b2.push(1)
+    assert keylens_diff_v1(a2, b2, 1, mut out) == 4
+    let a3 = Vec.new<u64>()
+    a3.push(4294967295)
+    let b3 = Vec.new<u64>()
+    b3.push(4294967295)
+    assert keylens_diff_v1(a3, b3, 1, mut out) == 0
+}

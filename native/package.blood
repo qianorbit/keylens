@@ -1,0 +1,5 @@
+Package {
+    name: "keylens_native"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["keylens_abi_version", "keylens_labels_v1", "keylens_stats_v1", "keylens_diff_v1", "keylens_merge_counts_v1", "keylens_merge_counts_v2"] }
+}

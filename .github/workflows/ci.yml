@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install and verify clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          clang --version
+          clang --version | grep -E 'clang version (1[6-9]|[2-9][0-9])\.'
+      - name: Install pinned Blood compiler
+        run: python tools/ci/install_blood.py
+      - name: Install build and test tools
+        run: python -m pip install --upgrade pip build pytest
+      - name: Build source and wheel
+        env:
+          BLOOD_CPU: generic
+        run: python -m build
+      - name: Install wheel and run tests
+        shell: bash
+        run: |
+          python -m pip install dist/keylens-0.0.1-*.whl
+          python -m pytest -q tests

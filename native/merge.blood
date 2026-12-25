@@ -1,0 +1,356 @@
+namespace keylens_native
+
+/// keylens_merge_counts_v1: expected vs actual row counts per display group for a
+/// multi-table merge audit.
+///
+/// `ids` and `table_ids` have equal length. `table_id` ranges over 0..n_sources:
+/// tables 0..n_sources-1 are the source tables and table n_sources is the final
+/// merged result table. Rows with id 0 are indeterminate and are ignored entirely.
+/// M = max(ids) over all rows (M = 0 when every id is 0 or the input is empty).
+/// `out` must hold at least 4 + 2 * (M + 1) u64 words:
+///   out[0]       = sum of expected rows over all groups
+///   out[1]       = sum of actual rows over all groups
+///   out[2]       = sum of max(expected - actual, 0) per group (missing rows)
+///   out[3]       = sum of max(actual - expected, 0) per group (extra rows)
+///   out[4 + 2*g] = expected rows of display group g: the product of that key's
+///                  frequency across every source table 0..n_sources-1, or 0 when
+///                  any source table lacks the key
+///   out[5 + 2*g] = actual rows of display group g in the result table
+/// Group 0 is always (0, 0) because id 0 is ignored. Blank keys take a unique
+/// positive id per row at the labels stage, so a blank source key cannot line up
+/// with the other sources (expected 0) and a blank result row counts as extra.
+/// All counts and products are u64 and are computed per display group; row pairs
+/// are never expanded. A product beyond u64 traps (overflow checks stay on).
+///
+/// Return codes: 0 ok; 1 ids/table_ids length mismatch; 2 n_sources == 0;
+/// 3 a table_id beyond n_sources; 4 an id beyond 2^32-1; 5 out too small for
+/// 4 + 2 * (M + 1); 6 n_sources beyond 2^32-1 (key encoding bound).
+@export("keylens_merge_counts_v1")
+pub fn keylens_merge_counts_v1(ids: [u64], table_ids: [u64], n_sources: u64, mut out: [u64]) -> i32 {
+    let n = ids.len()
+    if table_ids.len() != n { return 1 }
+    if n_sources == 0 { return 2 }
+    if n_sources > 4294967295 { return 6 }
+
+    // One pass: validate every row, track M, and count per (table, id). The key
+    // packs table * 2^32 + id, which stays inside u64 because table <= n_sources
+    // <= 2^32-1 and id <= 2^32-1.
+    let counts = Map.new<u64, u64>()
+    let M: u64 = 0
+    for i in 0..n {
+        let id = ids[i]
+        let t = table_ids[i]
+        if t > n_sources { return 3 }
+        if id > 4294967295 { return 4 }
+        if id > M { M = id }
+        if id != 0 {
+            let key = t * 4294967296 + id
+            let c = counts.lookup(key) ?? 0
+            counts.insert(key, c + 1)
+        }
+    }
+    if out.len() < 4 + 2 * (M + 1) { return 5 }
+
+    // Per display key: how many source tables carry it and the product of their
+    // frequencies; the result table contributes its actual count separately.
+    let srcAgg = Map.new<u64, (u64, u64)>()
+    let actAgg = Map.new<u64, u64>()
+    let ks = counts.keys_view()
+    for i in 0..ks.len() {
+        let key = ks[i]
+        let c = counts.lookup(key) ?? 0
+        let t = key >> 32
+        let g = key & 4294967295
+        if t < n_sources {
+            let f = srcAgg.lookup(g) ?? (0, 1)
+            srcAgg.insert(g, (f.0 + 1, f.1 * c))
+        } else {
+            actAgg.insert(g, c)
+        }
+    }
+
+    // Write the header sums and one (expected, actual) pair per group 0..M.
+    let sumE: u64 = 0
+    let sumA: u64 = 0
+    let sumMissing: u64 = 0
+    let sumExtra: u64 = 0
+    for g in 0..(M + 1) {
+        let f = srcAgg.lookup(g) ?? (0, 1)
+        let e = if f.0 == n_sources { f.1 } else { 0 }
+        let a = actAgg.lookup(g) ?? 0
+        out[4 + 2 * g] = e
+        out[5 + 2 * g] = a
+        sumE = sumE + e
+        sumA = sumA + a
+        if e > a {
+            sumMissing = sumMissing + (e - a)
+        } else {
+            sumExtra = sumExtra + (a - e)
+        }
+    }
+    out[0] = sumE
+    out[1] = sumA
+    out[2] = sumMissing
+    out[3] = sumExtra
+    0
+}
+
+/// Versioned join-mode counter. mode: 0 inner, 1 left, 2 right, 3 outer,
+/// 4 left anti, 5 right anti. v1 above remains the stable inner ABI.
+@export("keylens_merge_counts_v2")
+pub fn keylens_merge_counts_v2(ids: [u64], table_ids: [u64], n_sources: u64, mode: u64, mut out: [u64]) -> i32 {
+    let n = ids.len()
+    if table_ids.len() != n { return 1 }
+    if n_sources == 0 { return 2 }
+    if n_sources > 4294967295 { return 6 }
+    if mode > 5 { return 7 }
+    let counts = Map.new<u64, u64>()
+    let M: u64 = 0
+    for i in 0..n {
+        let id = ids[i]
+        let t = table_ids[i]
+        if t > n_sources { return 3 }
+        if id > 4294967295 { return 4 }
+        if id > M { M = id }
+        if id != 0 {
+            let packed = t * 4294967296 + id
+            counts.insert(packed, (counts.lookup(packed) ?? 0) + 1)
+        }
+    }
+    if out.len() < 4 + 2 * (M + 1) { return 5 }
+    let expected = Map.new<u64, u64>()
+    let actual = Map.new<u64, u64>()
+    for g in 1..(M + 1) {
+        let src = Vec.new<u64>()
+        for t in 0..n_sources { src.push(counts.lookup(t * 4294967296 + g) ?? 0) }
+        let result_n = counts.lookup(n_sources * 4294967296 + g) ?? 0
+        let e: u64 = 0
+        if mode == 0 {
+            e = 1
+            for f in src { if f == 0 { e = 0 } else { e = e * f } }
+        } else if mode == 1 {
+            e = src[0]
+            for i in 1..n_sources { e = e * (if src[i] > 0 { src[i] } else { 1 }) }
+        } else if mode == 2 {
+            e = src[n_sources - 1]
+            for i in 0..(n_sources - 1) { e = e * (if src[i] > 0 { src[i] } else { 1 }) }
+        } else if mode == 3 {
+            e = 1
+            let present = false
+            for f in src { if f > 0 { e = e * f; present = true } }
+            if !present { e = 0 }
+        } else if mode == 4 {
+            e = src[0]
+            for i in 1..n_sources { if src[i] > 0 { e = 0 } }
+        } else {
+            e = src[n_sources - 1]
+            for i in 0..(n_sources - 1) { if src[i] > 0 { e = 0 } }
+        }
+        expected.insert(g, e)
+        actual.insert(g, result_n)
+    }
+    let se: u64 = 0
+    let sa: u64 = 0
+    let sm: u64 = 0
+    let sx: u64 = 0
+    for g in 0..(M + 1) {
+        let e = expected.lookup(g) ?? 0
+        let a = actual.lookup(g) ?? 0
+        out[4 + 2 * g] = e
+        out[5 + 2 * g] = a
+        se = se + e; sa = sa + a
+        if e > a { sm = sm + (e - a) } else { sx = sx + (a - e) }
+    }
+    out[0] = se; out[1] = sa; out[2] = sm; out[3] = sx
+    0
+}
+
+test "merge v2 join modes" {
+    let ids = Vec.new<u64>()
+    for v in [1u64, 1, 2, 1, 3, 1, 2, 3] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64, 0, 0, 1, 1, 2, 2, 2] { tabs.push(v) }
+    let expected = [2u64, 3, 3, 4, 1, 1]
+    for mode in 0..6 {
+        let out = Vec.new<u64>()
+        for _ in 0..12 { out.push(0) }
+        assert keylens_merge_counts_v2(ids, tabs, 2, mode, mut out) == 0
+        assert out[0] == expected[mode]
+        assert out[6] == (if mode == 0 || mode == 1 || mode == 2 || mode == 3 { 2 } else { 0 })
+        assert out[8] == (if mode == 1 || mode == 3 || mode == 4 { 1 } else { 0 })
+        assert out[10] == (if mode == 2 || mode == 3 || mode == 5 { 1 } else { 0 })
+    }
+}
+
+test "merge two sources product" {
+    // s0: [1,1,2]; s1: [1,1,1,2]; result: [1,1,2]. g1: 2*3=6 vs 2; g2: 1*1=1 vs 1.
+    let ids = Vec.new<u64>()
+    for v in [1u64, 1, 2, 1, 1, 1, 2, 1, 1, 2] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64, 0, 0, 1, 1, 1, 1, 2, 2, 2] { tabs.push(v) }
+    let out = Vec.new<u64>()
+    for _ in 0..10 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 2, mut out)
+    assert rc == 0
+    assert out[0] == 7
+    assert out[1] == 3
+    assert out[2] == 4
+    assert out[3] == 0
+    assert out[4] == 0
+    assert out[5] == 0
+    assert out[6] == 6
+    assert out[7] == 2
+    assert out[8] == 1
+    assert out[9] == 1
+}
+
+test "merge three sources product" {
+    // s0: [1,1,2,2,2]; s1: [1,1,1,2]; s2: [1,2,2]; result: [1,1,2].
+    // g1: 2*3*1=6 vs 2; g2: 3*1*2=6 vs 1.
+    let ids = Vec.new<u64>()
+    for v in [1u64, 1, 2, 2, 2, 1, 1, 1, 2, 1, 2, 2, 1, 1, 2] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3] { tabs.push(v) }
+    let out = Vec.new<u64>()
+    for _ in 0..10 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 3, mut out)
+    assert rc == 0
+    assert out[0] == 12
+    assert out[1] == 3
+    assert out[2] == 9
+    assert out[3] == 0
+    assert out[6] == 6
+    assert out[7] == 2
+    assert out[8] == 6
+    assert out[9] == 1
+}
+
+test "merge missing source and blank unique ids" {
+    // Blank keys take unique ids per row: s0 [1,2], s1 [1,3], result [1,2,3].
+    // g1: every source has it -> 1*1=1 expected, 1 actual; g2/g3 are single-source
+    // blanks -> expected 0, actual 1 each (extra rows).
+    let ids = Vec.new<u64>()
+    for v in [1u64, 2, 1, 3, 1, 2, 3] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64, 0, 1, 1, 2, 2, 2] { tabs.push(v) }
+    let out = Vec.new<u64>()
+    for _ in 0..12 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 2, mut out)
+    assert rc == 0
+    assert out[0] == 1
+    assert out[1] == 3
+    assert out[2] == 0
+    assert out[3] == 2
+    assert out[6] == 1
+    assert out[7] == 1
+    assert out[8] == 0
+    assert out[9] == 1
+    assert out[10] == 0
+    assert out[11] == 1
+}
+
+test "merge zero ids only" {
+    // Every id is 0 (indeterminate): M = 0, one group (0, 0), all sums zero.
+    let ids = Vec.new<u64>()
+    for v in [0u64, 0, 0, 0] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64, 0, 1, 1] { tabs.push(v) }
+    let out = Vec.new<u64>()
+    for _ in 0..6 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 1, mut out)
+    assert rc == 0
+    assert out[0] == 0
+    assert out[1] == 0
+    assert out[2] == 0
+    assert out[3] == 0
+    assert out[4] == 0
+    assert out[5] == 0
+}
+
+test "merge empty input" {
+    let ids = Vec.new<u64>()
+    let tabs = Vec.new<u64>()
+    let out = Vec.new<u64>()
+    for _ in 0..6 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 2, mut out)
+    assert rc == 0
+    assert out[0] == 0
+    assert out[1] == 0
+    assert out[2] == 0
+    assert out[3] == 0
+    assert out[4] == 0
+    assert out[5] == 0
+}
+
+test "merge single source" {
+    // n_sources = 1: expected = source frequency; the result keeps one id1 row and drops id2.
+    let ids = Vec.new<u64>()
+    for v in [1u64, 1, 2, 2, 2, 2, 2, 1] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64, 0, 0, 0, 0, 0, 0, 1] { tabs.push(v) }
+    let out = Vec.new<u64>()
+    for _ in 0..10 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 1, mut out)
+    assert rc == 0
+    assert out[0] == 7
+    assert out[1] == 1
+    assert out[2] == 6
+    assert out[3] == 0
+    assert out[6] == 2
+    assert out[7] == 1
+    assert out[8] == 5
+    assert out[9] == 0
+}
+
+test "merge u64 products" {
+    // 100_000 x 100_000 rows sharing one id: expected 10^10 needs u64, not u32.
+    let ids = Vec.new<u64>()
+    let tabs = Vec.new<u64>()
+    for _ in 0..100000 {
+        ids.push(1)
+        tabs.push(0)
+    }
+    for _ in 0..100000 {
+        ids.push(1)
+        tabs.push(1)
+    }
+    for _ in 0..5 {
+        ids.push(1)
+        tabs.push(2)
+    }
+    let out = Vec.new<u64>()
+    for _ in 0..8 { out.push(0) }
+    let rc = keylens_merge_counts_v1(ids, tabs, 2, mut out)
+    assert rc == 0
+    assert out[0] == 10000000000
+    assert out[1] == 5
+    assert out[2] == 9999999995
+    assert out[3] == 0
+    assert out[6] == 10000000000
+    assert out[7] == 5
+}
+
+test "merge invalid args" {
+    let ids = Vec.new<u64>()
+    for v in [1u64, 2] { ids.push(v) }
+    let tabs = Vec.new<u64>()
+    for v in [0u64] { tabs.push(v) }
+    let out = Vec.new<u64>()
+    for _ in 0..10 { out.push(0) }
+    assert keylens_merge_counts_v1(ids, tabs, 1, mut out) == 1 // length mismatch
+    let tabs2 = Vec.new<u64>()
+    for v in [0u64, 1] { tabs2.push(v) }
+    assert keylens_merge_counts_v1(ids, tabs2, 0, mut out) == 2 // n_sources 0
+    let tabs3 = Vec.new<u64>()
+    for v in [0u64, 2] { tabs3.push(v) }
+    assert keylens_merge_counts_v1(ids, tabs3, 1, mut out) == 3 // table 2 > n_sources
+    let ids2 = Vec.new<u64>()
+    for v in [4294967296u64] { ids2.push(v) }
+    let tabs4 = Vec.new<u64>()
+    for v in [0u64] { tabs4.push(v) }
+    assert keylens_merge_counts_v1(ids2, tabs4, 1, mut out) == 4 // id > 2^32-1
+    let out2 = Vec.new<u64>()
+    out2.push(0)
+    assert keylens_merge_counts_v1(ids, tabs2, 1, mut out2) == 5 // out too small
+    assert keylens_merge_counts_v1(ids, tabs2, 4294967296, mut out) == 6 // n_sources bound
+}
