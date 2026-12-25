@@ -132,7 +132,7 @@ jobs:
   macos-intel-smoke:
     if: github.event_name == 'push' || inputs.build_release
     needs: native
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/setup-python@v5
         with:
