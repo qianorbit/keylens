@@ -35,7 +35,7 @@ Pass a single header name or an **ordered tuple/list of header names** as `key`;
 
 ## Platform and build status
 
-The comparison kernel is compiled from Blood 0.0.22 and bundled in the wheel. Linux x86_64/aarch64, macOS 15+ arm64/x86_64, and Windows x86_64 are intended build targets. Windows is experimental upstream and requires clang 16+, `lld-link`, MSVC, and the Windows SDK. Intel macOS is cross-compiled on Apple Silicon, then smoke-tested on an Intel runner. Linux wheels must target `manylinux_2_28` (glibc 2.27 baseline), not a generic Linux tag. **These are target plans, not a claim that binary artifacts currently pass:** publish platform support only after the matching Actions build and installed-wheel tests succeed.
+The comparison kernel is compiled from Blood 0.0.22 and bundled in the wheel. Linux x86_64/aarch64, macOS 15+ arm64 (Apple Silicon/M-series), and Windows x86_64 are intended build targets. Windows is experimental upstream and requires clang 16+, `lld-link`, MSVC, and the Windows SDK. Linux wheels must target `manylinux_2_28` (glibc 2.27 baseline), not a generic Linux tag. **These are target plans, not a claim that binary artifacts currently pass:** publish platform support only after the matching Actions build and installed-wheel tests succeed.
 
 Source builds need Blood 0.0.22 and a working native toolchain. `KEYLENS_BLOOD_TARGET` selects a Blood target and `KEYLENS_WHEEL_PLATFORM_TAG` may be set only by a platform-specific CI job that verifies the resulting binary’s actual compatibility.
 

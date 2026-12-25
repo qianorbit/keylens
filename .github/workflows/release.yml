@@ -65,11 +65,6 @@ jobs:
             platform_tag: macosx_15_0_arm64
             blood_target: aarch64-apple-darwin
             deployment: '15.0'
-          - id: macos-x64-cross
-            runner: macos-26
-            platform_tag: macosx_15_0_x86_64
-            blood_target: x86_64-apple-darwin
-            deployment: '15.0'
           - id: windows-x64
             runner: windows-latest
             platform_tag: win_amd64
@@ -120,34 +115,16 @@ jobs:
         run: |
           python -m pip install --upgrade build pytest
           python -m build --wheel
-          if [ "${{ matrix.id }}" != "macos-x64-cross" ]; then
-            python -m pip install dist/keylens-0.0.1-*.whl
-            python -m pytest -q tests
-          fi
+          python -m pip install dist/keylens-0.0.1-*.whl
+          python -m pytest -q tests
       - uses: actions/upload-artifact@v4
         with:
           name: keylens-${{ matrix.id }}
           path: dist/*.whl
           if-no-files-found: error
-  macos-intel-smoke:
-    if: github.event_name == 'push' || inputs.build_release
-    needs: native
-    runs-on: macos-26-intel
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: keylens-macos-x64-cross
-          path: dist
-      - name: Test Intel macOS cross-target wheel on Intel runner
-        run: |
-          python -m pip install dist/keylens-0.0.1-*.whl
-          python -c 'import keylens; from keylens import _native; assert _native.is_available(); print(keylens.__file__)'
   release:
     if: github.event_name == 'push' || inputs.build_release
-    needs: [linux, native, macos-intel-smoke]
+    needs: [linux, native]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
