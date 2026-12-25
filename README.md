@@ -10,7 +10,7 @@ KeyLens audits local Excel workbooks for mismatched and missed join pairs. It co
 python -m pip install keylens==0.0.1
 ```
 
-The package name and first PyPI release may not yet be available. If installation returns ‘No matching distribution’, use a published release artifact once available; no platform should be considered supported until its GitHub Actions wheel build and installation test pass.
+The 0.0.1 release supports Linux x86_64/aarch64 and Windows x86_64. No macOS wheel is included in this release. Direct PyPI installation is pending Trusted Publisher setup and a manual publish dispatch; use the GitHub Release artifacts until then.
 
 Before the first PyPI publication, the owner must register the repository/workflow/environment as a PyPI Trusted Publisher; no upload has been performed.
 
@@ -35,7 +35,7 @@ Pass a single header name or an **ordered tuple/list of header names** as `key`;
 
 ## Platform and build status
 
-The comparison kernel is compiled from Blood 0.0.22 and bundled in the wheel. Linux x86_64/aarch64, macOS 15+ arm64 (Apple Silicon/M-series), and Windows x86_64 are intended build targets. Windows is experimental upstream and requires clang 16+, `lld-link`, MSVC, and the Windows SDK. Linux wheels must target `manylinux_2_28` (glibc 2.27 baseline), not a generic Linux tag. **These are target plans, not a claim that binary artifacts currently pass:** publish platform support only after the matching Actions build and installed-wheel tests succeed.
+The comparison kernel is compiled from Blood 0.0.22 and bundled in the wheel. Version 0.0.1 supports Linux x86_64/aarch64 (`manylinux_2_28`) and Windows x86_64. Windows requires clang 16+, `lld-link`, MSVC, and the Windows SDK. No macOS wheel is available for this release.
 
 Source builds need Blood 0.0.22 and a working native toolchain. `KEYLENS_BLOOD_TARGET` selects a Blood target and `KEYLENS_WHEEL_PLATFORM_TAG` may be set only by a platform-specific CI job that verifies the resulting binary’s actual compatibility.
 
