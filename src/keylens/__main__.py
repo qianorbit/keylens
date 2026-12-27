@@ -1,4 +1,4 @@
-"""Local, count-only-by-default command line for the KeyLens workbook auditor."""
+"""Local workbook audit and aggregate impact command line; no raw cells by default."""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +23,30 @@ def _sample_limit(value):
     return number
 
 
+def _scale(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if not 0 <= number <= 6:
+        raise argparse.ArgumentTypeError("must be an integer from 0 through 6")
+    return number
+
+
+def _input_options(command):
+    command.add_argument("left", type=Path, metavar="LEFT.xlsx")
+    command.add_argument("right", type=Path, metavar="RIGHT.xlsx")
+    command.add_argument("--key", required=True, action="append", metavar="COLUMN",
+                         help="exact column header; repeat in order for a composite key")
+    for side in ("left", "right"):
+        command.add_argument(f"--{side}-sheet", default=0, metavar="NAME",
+                             help=f"exact worksheet name in the {side} workbook (default: first sheet)")
+    command.add_argument("--json", type=Path, metavar="NEW_FILE",
+                         help="write a detailed report, including sensitive values, to a NEW file in a private directory")
+    command.add_argument("--max-examples", type=_sample_limit, default=20, metavar="N",
+                         help="JSON examples per issue category, 0 to 1000 (default: 20; 0 for none)")
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="keylens", description="Audit Excel join keys locally.")
     try:
@@ -38,19 +62,28 @@ def _parser():
                "2 error or incomplete comparison (including excluded rows).",
         allow_abbrev=False,
     )
-    command.add_argument("left", type=Path, metavar="LEFT.xlsx")
-    command.add_argument("right", type=Path, metavar="RIGHT.xlsx")
-    command.add_argument("--key", required=True, action="append", metavar="COLUMN",
-                         help="exact column header; repeat in order for a composite key")
-    for side in ("left", "right"):
-        command.add_argument(f"--{side}-sheet", default=0, metavar="NAME",
-                             help=f"exact worksheet name in the {side} workbook (default: first sheet)")
-    command.add_argument("--json", type=Path, metavar="NEW_FILE",
-                         help="write a detailed report, including cell values, to a NEW file in a private directory")
-    command.add_argument("--max-examples", type=_sample_limit, default=20, metavar="N",
-                         help="JSON examples per issue category, 0 to 1000 (default: 20; 0 for none)")
+    _input_options(command)
     command.add_argument("--fail-on-issues", action="store_true",
                          help="return 1 on confirmed mismatches or risk indicators in a complete audit")
+    impact = commands.add_parser(
+        "impact", help="quantify value drift from incorrect Excel join pairs",
+        description="Measure quantity × unit-price drift against display-key pairs for one pandas import mode. "
+                    "Prints only aggregate counts and exact decimal values, not raw cells.",
+        epilog="Exit: 0 complete with correct pair set; 1 complete with false or missed pairs "
+               "(even when net value is zero); 2 error or incomplete assessment.",
+        allow_abbrev=False,
+    )
+    _input_options(impact)
+    impact.add_argument("--quantity", required=True, metavar="LEFT_COLUMN",
+                        help="exact quantity column in the left worksheet")
+    impact.add_argument("--unit-price", required=True, metavar="RIGHT_COLUMN",
+                        help="exact unit-price column in the right worksheet")
+    impact.add_argument("--mode", choices=("default", "str"), required=True,
+                        help="pandas import mode to compare against the display-key pair set")
+    impact.add_argument("--quantity-scale", type=_scale, default=0, metavar="N",
+                        help="decimal places required for quantity (default: 0)")
+    impact.add_argument("--price-scale", type=_scale, default=2, metavar="N",
+                        help="decimal places required for unit price (default: 2)")
     return parser
 
 
@@ -96,6 +129,78 @@ def _error(message):
     return 2
 
 
+def _publish_report(path, report):
+    try:
+        _write_new(path, report)
+    except FileExistsError:
+        return _error("Report destination already exists. Nothing was overwritten.")
+    except (OSError, ValueError, TypeError):
+        return _error("Cannot write the report. Use a new path in a writable private directory "
+                      "on a filesystem that supports hard links.")
+    print("Detailed JSON written. It may contain sensitive workbook data.")
+    return 0
+
+
+def _run_impact(args, key):
+    # Import here so the legacy audit command is independent of the optional
+    # impact implementation even when developing from a source checkout.
+    from . import audit_impact
+
+    if not args.quantity.strip() or not args.unit_price.strip():
+        return _error("Quantity and unit-price headers must be non-empty.")
+    try:
+        with warnings.catch_warnings(record=True) as notices:
+            report = audit_impact(
+                args.left, args.right, key=key, left_quantity=args.quantity,
+                right_unit_price=args.unit_price, mode=args.mode,
+                quantity_scale=args.quantity_scale, price_scale=args.price_scale,
+                left_sheet=args.left_sheet, right_sheet=args.right_sheet,
+                max_examples=args.max_examples if args.json else 0,
+            )
+    except (ValueError, OSError, OverflowError, NativeError) as exc:
+        if isinstance(exc, (OverflowError, NativeError)):
+            return _error("Native impact calculation failed or exceeded its exact integer range. "
+                          "No complete impact result was produced.")
+        return _error(_audit_error(exc))
+    summary = report.summary
+    print("KeyLens impact")
+    print(f"Import mode: {args.mode}")
+    print(f"Status: {report.status}")
+    print("Model: quantity × unit price, consistent units and currency; not actual financial loss.")
+    print(f"Input rows: left={summary['left_rows']}, right={summary['right_rows']}")
+    for field, label in (
+        ("expected_pairs", "Expected display pairs"),
+        ("imported_pairs", "Imported pairs"),
+        ("false_matches", "False pairs"),
+        ("missed_matches", "Missed pairs"),
+        ("expected_value", "Expected value"),
+        ("imported_value", "Imported value"),
+        ("common_value", "Common value"),
+        ("false_value", "False-pair value"),
+        ("missed_value", "Missed-pair value"),
+        ("gross_value", "Gross discrepancy"),
+        ("net_value", "Net discrepancy (imported minus expected)"),
+    ):
+        value = summary[field]
+        print(f"{label}: {value if value is not None else 'unknown'}")
+    print(f"Value decimal places: {summary['value_scale']}")
+    if notices:
+        print(f"Reader warnings: {len(notices)} (details withheld from terminal)")
+    if args.json is not None:
+        if _publish_report(args.json, report):
+            return 2
+    if report.status not in ("pass", "fail"):
+        return _error("Incomplete impact assessment. Do not treat unknown figures as zero.")
+    counts = summary["false_matches"], summary["missed_matches"]
+    if any(type(n) is not int or n < 0 for n in counts):
+        return _error("Impact pair counts are unavailable or invalid.")
+    if any(counts):
+        return 1
+    if report.status != "pass":
+        return _error("Inconsistent impact result. No clean assessment can be reported.")
+    return 0
+
+
 def main(argv=None):
     args = _parser().parse_args(argv)
     if any(not name.strip() for name in args.key) or len(set(args.key)) != len(args.key):
@@ -105,6 +210,8 @@ def main(argv=None):
     if any(p.suffix.lower() != ".xlsx" for p in (args.left, args.right)):
         return _error("Supply two .xlsx workbooks.")
     key = args.key[0] if len(args.key) == 1 else tuple(args.key)
+    if args.command == "impact":
+        return _run_impact(args, key)
     try:
         # Workbook readers can emit warnings containing cell values. Never echo them.
         with warnings.catch_warnings(record=True) as notices:
@@ -131,14 +238,8 @@ def main(argv=None):
     if notices:
         print(f"Reader warnings: {len(notices)} (details withheld from terminal)")
     if args.json is not None:
-        try:
-            _write_new(args.json, report)
-        except FileExistsError:
-            return _error("Report destination already exists. Nothing was overwritten.")
-        except (OSError, ValueError, TypeError):
-            return _error("Cannot write the report. Use a new path in a writable private directory "
-                          "on a filesystem that supports hard links.")
-        print("Detailed JSON written. It may contain sensitive workbook data.")
+        if _publish_report(args.json, report):
+            return 2
     if incomplete:
         return _error("Incomplete comparison. Counts cover assessed rows and available import modes only.")
     if args.fail_on_issues and (false or missed or any(risks.values())):

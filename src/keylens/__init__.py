@@ -31,17 +31,20 @@
 """
 
 from ._merge import MergeReport, verify_merge
+from ._impact import ImpactReport, audit_impact
 from ._multi import MultiTableReport, TableComparison, audit_all_pairs, audit_baseline
 from ._report import AuditReport, audit
 from ._tables import Table
 
 __all__ = [
     "AuditReport",
+    "ImpactReport",
     "MergeReport",
     "MultiTableReport",
     "Table",
     "TableComparison",
     "audit",
+    "audit_impact",
     "audit_all_pairs",
     "audit_baseline",
     "verify_merge",

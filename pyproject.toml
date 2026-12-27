@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "keylens"
 version = "0.0.2"
-description = "Audit Excel joins for false matches, missed matches, and row-count drift with a native Blood engine."
+description = "Audit Excel join correctness and modeled quantity-price impact with a native Blood engine."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Proprietary"

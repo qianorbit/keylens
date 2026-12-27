@@ -1,6 +1,7 @@
 """keylens._reader — read left/right .xlsx key columns with openpyxl evidence and pandas import modes.
 
-read_inputs(left, right, key, left_sheet, right_sheet) -> (cells, nleft, modes, errors)
+read_inputs(left, right, key, left_sheet, right_sheet, *, left_measure=None,
+            right_measure=None) -> (cells, nleft, modes, errors)
 
 cells  : one dict per KEY cell, left file first then right, each ascending source row.
 nleft  : number of kept left rows.
@@ -18,6 +19,10 @@ Contract (local .xlsx, first row = header, one or more same-named key columns):
   zero cells.
 * openpyxl records the evidence; pandas.read_excel supplies imported values for the
   default mode and, with dtype=str forced, for the str mode.
+* Optional left_measure/right_measure names select one source measure column on
+  the corresponding side, read in the same evidence pass and row order as the
+  key. Its raw cell value and source metadata are attached as "_measure". No
+  display formatting, formula evaluation or numeric interpretation is attempted.
 
 Errors:
 * Structural problems raise directly: a non-string/path-like or non-.xlsx path, a missing
@@ -233,7 +238,33 @@ def _key_row(ws, r, key_cols, header, merged_anchors, fname):
     return record
 
 
-def _read_evidence(path, sheet, key):
+def _header_column(header, name, ws, fname):
+    """Resolve the exact source header before pandas can rename duplicates."""
+    matches = [idx for idx, val in enumerate(header, start=1)
+               if val is not None and str(val) == name]
+    if not matches:
+        raise ValueError("column '%s' not found in the header row of sheet '%s' in %s" % (name, ws.title, fname))
+    if len(matches) > 1:
+        raise ValueError("header column '%s' is duplicated in sheet '%s' of %s" % (name, ws.title, fname))
+    return matches[0]
+
+
+def _measure_evidence(ws, r, col, header, anchors, fname):
+    """Observe, never interpret, the source measure associated with this key row."""
+    cell = ws.cell(r, col)
+    return {
+        "column": str(header[col - 1]),
+        "coordinate": cell.coordinate,
+        "value": _json_safe(cell.value),
+        "data_type": cell.data_type,
+        "number_format": cell.number_format,
+        "merged": isinstance(cell, MergedCell) or (r, col) in anchors,
+        "file": fname,
+        "sheet": ws.title,
+    }
+
+
+def _read_evidence(path, sheet, key, measure=None):
     """openpyxl evidence pass. Returns {cells, kept_rows, last_nonempty}; raises ValueError."""
     fname = os.path.basename(str(path))
     try:
@@ -246,20 +277,15 @@ def _read_evidence(path, sheet, key):
         ws = _resolve_sheet(wb, sheet, fname)
         header, kept_rows, anchors = _sheet_layout(ws)
         keys = key if isinstance(key, (tuple, list)) else (key,)
-        key_cols = []
-        for name in keys:
-            matches = [idx for idx, val in enumerate(header, start=1)
-                       if val is not None and str(val) == name]
-            if not matches:
-                raise ValueError("column '%s' not found in the header row of sheet '%s' in %s" % (name, ws.title, fname))
-            if len(matches) > 1:
-                raise ValueError("header column '%s' is duplicated in sheet '%s' of %s" % (name, ws.title, fname))
-            key_cols.append(matches[0])
+        key_cols = [_header_column(header, name, ws, fname) for name in keys]
+        measure_col = _header_column(header, measure, ws, fname) if measure is not None else None
 
         cells = []
         for r in kept_rows:
             record = _key_row(ws, r, key_cols, header, anchors, fname)
             record["imported"] = {m: None for m in MODES}
+            if measure_col is not None:
+                record["_measure"] = _measure_evidence(ws, r, measure_col, header, anchors, fname)
             cells.append(record)
         return {"cells": cells, "kept_rows": kept_rows, "key_cols": key_cols,
                 "last_nonempty": kept_rows[-1] if kept_rows else 1}
@@ -308,18 +334,29 @@ def _group_ids(left_series, right_series):
     return [int(code) + 1 if code >= 0 else 0 for code in codes.tolist()]
 
 
-def read_inputs(left, right, key, left_sheet, right_sheet):
-    """Read both workbooks and return (cells, nleft, modes, errors)."""
+def read_inputs(left, right, key, left_sheet, right_sheet, *, left_measure=None,
+                right_measure=None):
+    """Read both workbooks and return (cells, nleft, modes, errors).
+
+    Measure column names are optional per side. When supplied, every kept key
+    row on that side has the exact source measure cell in its "_measure" field.
+    The measure does not affect pandas key grouping or which rows are kept.
+    """
     keys = key if isinstance(key, (tuple, list)) else (key,)
     if not keys or any(not isinstance(name, str) or not name.strip() for name in keys) or len(set(keys)) != len(keys):
         raise ValueError("key must be a non-empty string or unique sequence of non-empty strings")
     key = keys[0] if isinstance(key, str) else tuple(keys)
 
+    measures = {"left": left_measure, "right": right_measure}
+    for side, name in measures.items():
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ValueError("%s_measure must be a non-empty column name or None" % side)
+
     sides = (("left", left, left_sheet), ("right", right, right_sheet))
     info = {}
     for side, path, sheet in sides:
         _check_input_path(path)
-        info[side] = _read_evidence(path, sheet, key)
+        info[side] = _read_evidence(path, sheet, key, measures[side])
 
     cells = []
     nleft = 0

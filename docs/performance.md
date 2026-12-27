@@ -94,3 +94,20 @@ with TemporaryDirectory() as tmp:
 ```
 
 For these tests, the elapsed interval covers `verify_merge` after workbook creation, and peak RSS includes workbook creation and imports. The expected rows can grow combinatorially; actual workbook size, number of distinct keys, sheet formatting, selected columns, duplicates, missing data and host resources all influence performance.
+
+## Weighted join impact without expanding pair rows
+
+The development impact kernel groups right-side price sums by display ID, selected import ID, and their intersection. It derives each left quantity's expected, imported and common extended values from those group sums. All additions and multiplications are checked unsigned integers; unrepresentable inputs fail rather than wrapping. No Cartesian list of matching row pairs is allocated.
+
+On the same Intel Xeon Platinum 8573C host, a standalone Blood 0.0.24 **O3 + Full LTO** generic native test library was evaluated with preallocated ctypes inputs/output. Nine calls per case were timed after warm-up. The synthetic native library SHA-256 was `2293ab247df2609e13ee325f935cdc9cee0bea54afc53364b68bbd5da62be252`.
+
+| Left rows | Right rows | Shared groups | Virtual inner join pairs | Median native kernel time |
+| ---: | ---: | ---: | ---: | ---: |
+| 40,000 | 25,000 | 1 | 1,000,000,000 | 1.530 ms |
+| 100,000 | 100,000 | 100 | 100,000,000 | 5.203 ms |
+| 100,000 | 100,000 | 100,000 | 100,000 | 12.384 ms |
+| 250,000 | 250,000 | 1 | 62,500,000,000 | 14.161 ms |
+
+These are **hypothetical row-pair cardinalities with aggregate values**, not physical Excel rows or expanded results. Timings exclude workbook IO, parsing, ID construction, Python marshaling, allocation outside the native call and report formatting. Build flags and data distribution may affect times; the wheel's native library need not be byte-identical to this optimized standalone test.
+
+The one-billion-pair case is included as a native unit test, along with invalid inputs and overflow rejection. See the [live synthetic business scenario and its interpretation](impact-audit.md). Independent brute-force oracle checks on bounded groups compare the complete totals and per-left slots, not just their number.

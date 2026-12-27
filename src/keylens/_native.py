@@ -38,7 +38,7 @@ import re
 import sys
 from pathlib import Path
 
-__all__ = ["NativeError", "MAX_ID", "labels", "stats", "diff", "merge_counts", "is_available"]
+__all__ = ["NativeError", "MAX_ID", "labels", "stats", "diff", "merge_counts", "impact", "is_available"]
 
 MAX_ID = 0xFFFFFFFF  # group ids are restricted to <= 2^32 - 1
 _ABI_VERSION = 1
@@ -117,6 +117,10 @@ def _load():
         lib.keylens_merge_counts_v2.argtypes = [
             ctypes.POINTER(_u64), _size, ctypes.POINTER(_u64), _size, _u64, _u64,
             ctypes.POINTER(_u64), _size]
+        lib.keylens_impact_v1.restype = _i32
+        lib.keylens_impact_v1.argtypes = [
+            ctypes.POINTER(_u64), _size, ctypes.POINTER(_u64), _size,
+            ctypes.POINTER(_u64), _size, _u64, ctypes.POINTER(_u64), _size]
         lib.blood_last_trap_code.restype = _i32
         lib.blood_last_trap_code.argtypes = []
     except AttributeError as exc:
@@ -141,6 +145,8 @@ def _call_checked(name, *args):
     if trap != 0:
         raise NativeError("blood_last_trap_code reported %d after %s" % (trap, name))
     if rc != 0:
+        if name == "keylens_impact_v1" and rc == 3:
+            raise NativeError("impact exceeds the unsigned 64-bit monetary range; no totals returned")
         raise NativeError("%s returned %d (invalid length or argument)" % (name, rc))
 
 
@@ -371,6 +377,40 @@ def merge_counts(ids, table_ids, n_sources, join="inner"):
         "extra_rows": out[3],
         "groups": groups,
     }
+
+
+def impact(display, mode, weights, nleft):
+    """Compute weighted INNER-join totals and triples of per-left contributions."""
+    n = len(display)
+    if len(mode) != n or len(weights) != n:
+        raise ValueError("impact columns must have equal lengths")
+    _check_int(nleft, "nleft")
+    if nleft > n:
+        raise ValueError("nleft exceeds impact row count")
+    for label, ids in (("display", display), ("mode", mode)):
+        _validate_ids(ids, label)
+        if 0 in ids:
+            raise ValueError("impact requires determinate positive group ids")
+    for value in weights:
+        _check_int(value, "weight")
+        if value > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError("impact weight exceeds unsigned 64-bit range")
+    size = 6 + 3 * nleft
+    out = (_u64 * size)()
+    _call_checked("keylens_impact_v1", _pack_u64(display), n, _pack_u64(mode), n,
+                  _pack_u64(weights), n, nleft, out, size)
+    expected, imported, common, false, missed, gross = out[:6]
+    rows = list(zip(out[6::3], out[7::3], out[8::3]))
+    # Verify internal consistency before exposing any monetary total. This is
+    # contract validation, not a Python implementation of the weighted join.
+    if (any(c > min(e, i) for e, i, c in rows)
+            or (sum(row[0] for row in rows), sum(row[1] for row in rows),
+                sum(row[2] for row in rows)) != (expected, imported, common)
+            or common > min(expected, imported)
+            or false != imported - common or missed != expected - common
+            or gross != false + missed):
+        raise NativeError("keylens_impact_v1 returned inconsistent monetary totals")
+    return (expected, imported, common, false, missed, gross), rows
 
 
 def is_available():

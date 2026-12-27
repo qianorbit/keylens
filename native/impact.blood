@@ -1,0 +1,152 @@
+namespace keylens_native
+
+/// Exact quantity × unit price sensitivity of two INNER join interpretations.
+/// Input columns are concatenated left then right. Left weights are quantities;
+/// right weights are unit prices; callers supply exact nonnegative integer units.
+/// Display and selected import/mode IDs are positive and at most 2^32-1.
+/// Every pair in the intersection must match both IDs (the tuple group).
+/// No assumption of unique keys, equal prices, or expanded join pair storage.
+///
+/// Output length must be exactly 6 + 3 * nl:
+///   expected(display), imported(mode), common, false, missed, gross
+///   followed by (expected, imported, common) for each left row in order.
+/// Status: 0 ok, 1 invalid shape, 2 invalid ID, 3 unsigned arithmetic overflow.
+/// All nonzero statuses leave the caller's output untouched. Grouped sums,
+/// even groups not reached by a left row, must fit in u64.
+/// O(N) expected hashing work and O(N) auxiliary storage, independent of
+/// the number of hypothetical join pairs. No rounding or floating-point math.
+@export("keylens_impact_v1")
+pub fn keylens_impact_v1(display: [u64], mode: [u64], weights: [u64], nl: u64, mut out: [u64]) -> i32 {
+    let n = display.len()
+    if mode.len() != n || weights.len() != n || nl > n { return 1 }
+    if nl > (std.u64.MAX - 6u64) / 3u64 { return 1 }
+    if out.len() != 6u64 + 3u64 * nl { return 1 }
+    for i in 0..n {
+        if display[i] == 0u64 || display[i] > 4294967295u64 || mode[i] == 0u64 || mode[i] > 4294967295u64 { return 2 }
+    }
+    try {
+        let values = impact_compute(display, mode, weights, nl)?
+        for i in 0..values.len() { out[i] = values[i] }
+        0i32
+    } catch { std.Overflow { .. } => 3i32 }
+}
+
+/// Accumulate group price sums, compute each order row's exposure, and only
+/// publish the staged values after even the combined gross change is checked.
+fn impact_compute(display: [u64], mode: [u64], weights: [u64], nl: u64) -> Vec<u64> fails { std.Overflow } {
+    let expected_prices = Map.new<u64, u64>()
+    let imported_prices = Map.new<u64, u64>()
+    let common_prices = Map.new<u64, u64>()
+    for j in nl..display.len() {
+        let weight = weights[j]
+        let d = display[j]
+        let m = mode[j]
+        let pair = (d << 32) | m
+        expected_prices.insert(d, (expected_prices.lookup(d) ?? 0u64).checked_add(weight)?)
+        imported_prices.insert(m, (imported_prices.lookup(m) ?? 0u64).checked_add(weight)?)
+        common_prices.insert(pair, (common_prices.lookup(pair) ?? 0u64).checked_add(weight)?)
+    }
+    let staged = Vec.with_capacity<u64>(6u64 + 3u64 * nl)
+    for _ in 0..6 { staged.push(0u64) }
+    let expected_total = 0u64
+    let imported_total = 0u64
+    let common_total = 0u64
+    for i in 0..nl {
+        let quantity = weights[i]
+        let d = display[i]
+        let m = mode[i]
+        let pair = (d << 32) | m
+        let expected = quantity.checked_mul(expected_prices.lookup(d) ?? 0u64)?
+        let imported = quantity.checked_mul(imported_prices.lookup(m) ?? 0u64)?
+        let common = quantity.checked_mul(common_prices.lookup(pair) ?? 0u64)?
+        staged.push(expected)
+        staged.push(imported)
+        staged.push(common)
+        expected_total = expected_total.checked_add(expected)?
+        imported_total = imported_total.checked_add(imported)?
+        common_total = common_total.checked_add(common)?
+    }
+    let false_value = imported_total.checked_sub(common_total)?
+    let missed_value = expected_total.checked_sub(common_total)?
+    let gross = false_value.checked_add(missed_value)?
+    staged[0] = expected_total
+    staged[1] = imported_total
+    staged[2] = common_total
+    staged[3] = false_value
+    staged[4] = missed_value
+    staged[5] = gross
+    staged
+}
+
+test "impact: equal net amounts can hide offsetting false and missed matches" {
+    // Left order expects one $17 catalog row from display; selected import
+    // mode misses that row but picks a different same-price item. A common
+    // third item at $5 matches under both. Quantity=3; expected=imported=66.
+    let display: [u64; 4] = [1u64,1u64,2u64,1u64]
+    let mode: [u64; 4] = [1u64,2u64,1u64,1u64]
+    let weights: [u64; 4] = [3u64,17u64,17u64,5u64]
+    let out: [u64; 9] = [999u64; 9]
+    assert keylens_impact_v1(display, mode, weights, 1u64, mut out) == 0
+    assert out == [66u64,66u64,15u64,51u64,51u64,102u64,66u64,66u64,15u64]
+}
+
+test "impact: ordered left rows, duplicate prices, unique blank groups, zero quantities" {
+    let d: [u64; 8] = [1u64,1u64,3u64,4u64,1u64,1u64,2u64,5u64]
+    let m: [u64; 8] = [4u64,5u64,4u64,9u64,4u64,5u64,4u64,8u64]
+    let w: [u64; 8] = [2u64,3u64,0u64,7u64,101u64,203u64,9u64,999u64]
+    let out: [u64; 18] = [99u64; 18]
+    assert keylens_impact_v1(d,m,w,4u64,mut out) == 0
+    assert out == [1520u64,829u64,811u64,18u64,709u64,727u64,608u64,220u64,202u64,912u64,609u64,609u64,0u64,0u64,0u64,0u64,0u64,0u64]
+}
+
+test "impact: strict input and output shape, invalid IDs and empty joins" {
+    let out: [u64; 9] = [7u64; 9]
+    assert keylens_impact_v1([1u64],[1u64],[0u64],2u64,mut out) == 1
+    assert keylens_impact_v1([1u64],[],[0u64],1u64,mut out) == 1
+    assert keylens_impact_v1([1u64],[1u64],[0u64],0u64,mut out) == 1
+    assert keylens_impact_v1([0u64],[1u64],[0u64],1u64,mut out) == 2
+    assert keylens_impact_v1([1u64],[4294967296u64],[0u64],1u64,mut out) == 2
+    assert out == [7u64; 9]
+    assert keylens_impact_v1([4294967295u64],[4294967295u64],[std.u64.MAX],1u64,mut out) == 0
+    assert out == [0u64; 9]
+    let empty: [u64; 6] = [7u64; 6]
+    assert keylens_impact_v1([],[],[],0u64,mut empty) == 0
+    assert empty == [0u64; 6]
+}
+
+test "impact: atomic rejection of grouped price, product, total and gross overflow" {
+    let max = std.u64.MAX
+    let out: [u64; 9] = [17u64; 9]
+    // Group price sums overflow before multiplying a zero left quantity.
+    assert keylens_impact_v1([1u64,1u64,1u64],[1u64,1u64,1u64],[0u64,max,1u64],1u64,mut out) == 3
+    // Product overflows with individually representable group price.
+    assert keylens_impact_v1([1u64,1u64],[1u64,1u64],[2u64,max],1u64,mut out) == 3
+    // Both totals fit but gross false + missed overflows.
+    assert keylens_impact_v1([1u64,1u64,2u64],[1u64,2u64,1u64],[1u64,max,max],1u64,mut out) == 3
+    assert out == [17u64; 9]
+    let total_out: [u64; 12] = [42u64; 12]
+    assert keylens_impact_v1([1u64,1u64,1u64],[1u64,1u64,1u64],[1u64,1u64,max],2u64,mut total_out) == 3
+    assert total_out == [42u64; 12]
+}
+
+test "impact: a billion hypothetical join pairs do not materialize" {
+    let nl = 40000u64
+    let nr = 25000u64
+    let display = Vec.with_capacity<u64>(nl+nr)
+    let mode = Vec.with_capacity<u64>(nl+nr)
+    let weights = Vec.with_capacity<u64>(nl+nr)
+    for i in 0..(nl+nr) {
+        display.push(1u64)
+        mode.push(1u64)
+        weights.push(if i < nl { 2u64 } else { 7u64 })
+    }
+    let out = Vec.with_capacity<u64>(6u64+3u64*nl)
+    for _ in 0..(6u64+3u64*nl) { out.push(0u64) }
+    assert keylens_impact_v1(display,mode,weights,nl,mut out) == 0
+    assert out[0] == 14000000000u64
+    assert out[1] == out[0]
+    assert out[2] == out[0]
+    assert out[3] == 0u64 && out[4] == 0u64 && out[5] == 0u64
+    assert out[6] == 350000u64
+    assert out[out.len()-1u64] == 350000u64
+}
