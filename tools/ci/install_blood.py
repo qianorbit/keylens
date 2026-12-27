@@ -15,14 +15,14 @@ import tempfile
 import urllib.request
 import zipfile
 
-VERSION = "0.0.24"
+VERSION = "0.0.25"
 BASE = f"https://github.com/anomalyco/blood/releases/download/v{VERSION}"
-# https://github.com/anomalyco/blood/releases/tag/v0.0.24
+# https://github.com/anomalyco/blood/releases/tag/v0.0.25
 ASSETS = {
-    ("linux", "x86_64"): ("linux-x86_64.tar.gz", "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"),
-    ("linux", "arm64"): ("linux-arm64.tar.gz", "668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9"),
-    ("darwin", "arm64"): ("macos-arm64.tar.gz", "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7"),
-    ("win32", "x86_64"): ("windows-x86_64.zip", "4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2"),
+    ("linux", "x86_64"): ("linux-x86_64.tar.gz", "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"),
+    ("linux", "arm64"): ("linux-arm64.tar.gz", "68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"),
+    ("darwin", "arm64"): ("macos-arm64.tar.gz", "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"),
+    ("win32", "x86_64"): ("windows-x86_64.zip", "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"),
 }
 
 

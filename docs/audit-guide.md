@@ -64,7 +64,7 @@ The fields above are under `report.summary`. `report.issues` gives workbook, she
 
 ## Build the development version locally
 
-This is a source-build path for authorized users, not a published PyPI release. Install the official [Blood 0.0.24 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Python 3.10+ and the appropriate native toolchain. From a clean checkout:
+This is a source-build path for authorized users, not a published PyPI release. Install the official [Blood 0.0.25 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Python 3.10+ and the appropriate native toolchain. From a clean checkout:
 
 ```bash
 python -m venv .venv

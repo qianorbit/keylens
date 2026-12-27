@@ -132,9 +132,9 @@ These are deliberately scoped measurements, not end-to-end Excel speed claims. [
 
 ## What's in this repository?
 
-The Python API reads workbook cells with openpyxl and imports them with pandas. A native [Blood](https://github.com/anomalyco/blood) kernel compares groups of keys without materializing the full join just to count differences. A wheel includes that kernel; end users do not need the compiler. [Blood runtime and third-party notices](LICENSES/blood-0.0.24/THIRD-PARTY-NOTICES.md) are included separately from the proprietary KeyLens license.
+The Python API reads workbook cells with openpyxl and imports them with pandas. A native [Blood](https://github.com/anomalyco/blood) kernel compares groups of keys without materializing the full join just to count differences. A wheel includes that kernel; end users do not need the compiler. [Blood runtime and third-party notices](LICENSES/blood-0.0.25/THIRD-PARTY-NOTICES.md) are included separately from the proprietary KeyLens license.
 
-The published **v0.0.1** wheels were built with Blood **0.0.22**. The **0.0.2 development tree** targets Blood **0.0.24** and adds command-line join/impact audits for CI, multi-table checks, and projected result verification. A source change does not update a previously published wheel. The [audit guide](docs/audit-guide.md#run-an-audit-from-the-command-line-development-version) separates the development CLI from the released Python API.
+The published **v0.0.1** wheels were built with Blood **0.0.22**. The **0.0.2 development tree** targets Blood **0.0.25** and adds command-line join/impact audits for CI, multi-table checks, and projected result verification. A source change does not update a previously published wheel. The [audit guide](docs/audit-guide.md#run-an-audit-from-the-command-line-development-version) separates the development CLI from the released Python API.
 
 ## Commercial licensing
 

@@ -1,6 +1,6 @@
 """keylens._native - ctypes bindings for the Blood-compiled _libkeylens.so.
 
-Fixed native protocol (Blood 0.0.24):
+Fixed native protocol (Blood 0.0.25):
 
 * keylens_abi_version() -> u32 returns 1.
 * keylens_labels_v1(meta:[u64], data:[u8], mut out:[u64]) -> i32:

@@ -249,7 +249,7 @@ def main():
     except ImportError:
         print("未检测到 keylens：请先安装后重跑，例如")
         print("  https://github.com/qianorbit/keylens/releases")
-        print("已取得授权的用户可安装对应平台的发布 wheel，或按当前 README 使用 Blood 0.0.24 源码构建。")
+        print("已取得授权的用户可安装对应平台的发布 wheel，或按当前 README 使用 Blood 0.0.25 源码构建。")
         return 1
     with tempfile.TemporaryDirectory(prefix="keylens-multitable-") as tmp:
         out_dir = Path(tmp)

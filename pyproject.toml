@@ -9,7 +9,7 @@ description = "Audit Excel join correctness and modeled quantity-price impact wi
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Proprietary"
-license-files = ["LICENSE", "LICENSES/blood-0.0.24/*"]
+license-files = ["LICENSE", "LICENSES/blood-0.0.25/*"]
 dependencies = [
     "pandas>=2.2.3,<3",
     "openpyxl>=3.1.5,<4",
@@ -42,7 +42,7 @@ include = [
     "README.md",
     "docs/*.md",
     "LICENSE",
-    "LICENSES/blood-0.0.24/*",
+    "LICENSES/blood-0.0.25/*",
     "hatch_build.py",
     "pyproject.toml",
     ".github/workflows/*.yml",
