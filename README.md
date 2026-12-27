@@ -6,6 +6,12 @@ KeyLens is a local Excel reconciliation control for teams that join orders, supp
 
 The **0.0.2 development version** goes a step further: measure the modeled quantity × unit-price value of wrong and missed pairs, show how those discrepancies can cancel to zero, and rank affected left-side records for review. The workbooks stay on your machine.
 
+| **Proof, not just totals** | **22.37× observed** | **64.52× measured** |
+| :-- | :--: | :--: |
+| Source cells and modeled wrong/missed pair amounts | 32 wide-catalogue all-pairs public audit, identical JSON (single exploratory run) | Native difference check on 200,000 rows with agreeing display/import group IDs (median, excludes Excel) |
+
+Measured against the archived 0.0.2 development implementation, not competing applications. See the [scope and reproducible workloads](docs/performance.md#current-002-acceleration-repeated-reconciliations-and-native-pair-checks).
+
 [Try released v0.0.1](#try-the-sample) · [Impact audit (development)](docs/impact-audit.md) · [Audit guide](docs/audit-guide.md) · [Performance](docs/performance.md) · [Commercial licensing](#commercial-licensing)
 
 ## A reconciliation that passes the wrong checks
@@ -88,7 +94,35 @@ Use `report.summary["modes"]` for per-import counts, `report.issues` for cell ev
 
 KeyLens does not rewrite workbooks, infer your business rules, or reproduce every Excel display format. An impact audit pass means only that the modeled pair sets agree under the chosen display and import policies, not that invoices, quantities, taxes, discounts, postings or payments are correct. A formula, date, unsupported number format or uncertain long identifier should be reviewed, not silently counted as a clean match. See [supported keys, exclusions and multi-file examples](docs/audit-guide.md).
 
+## Reconcile a network of supplier catalogues
+
+An annual price list, a monthly vendor feed and the master product table may use different stored identifier types. If one approved master is authoritative, compare each supplier to that master. If every relationship must agree, examine all pairs.
+
+```python
+from keylens import audit_baseline, audit_all_pairs
+
+tables = {
+    "master": "master.xlsx",
+    "supplier_a": "supplier-a.xlsx",
+    "supplier_b": "supplier-b.xlsx",
+}
+# Select only the workflow required by your reconciliation policy.
+against_master = audit_baseline(tables, reference="master", key=("region", "sku"))
+all_relationships = audit_all_pairs(tables, key=("region", "sku"))
+print(against_master.status, all_relationships.status)
+```
+
+Use actual paths to trusted local workbooks and matching headers. In the optimized development build, each source's preparation is reused within the call; default/string import semantics, independent comparison results and source-cell evidence are retained. No global cache is carried to later calls. A workflow that examines 64 distinct sources has 2,016 relations. It reduces logical source preparation from 4,032 visits to 64 (63× fewer), not the number of relations or validation requirements.
+
+See [the audit guide](docs/audit-guide.md) for selecting the worksheet, evidence and failure policy, and the [commercial research](docs/commercial-hypothesis.md) for choosing the right control.
+
 ## Built for large reconciliations
+
+The new development build reused source preparation across a synthetic 32-catalogue all-pairs audit: **129.34 s → 5.78 s** (22.4×) in single exploratory public-call timings, producing byte-identical complete JSON reports. This workload contains 496 relations and 50 rows × 44 columns per catalogue. A separate 64-catalogue, 2,016-relation workload measured **222.73 s → 11.06 s** (20.1×).
+
+An isolated native test on 200,000 rows (100,000 left + 100,000 right), with agreeing display and import group-ID arrays of 200,000 entries each and bounded evidence capacity, improved **20.147 ms → 0.312 ms** (64.52× median). In count-only mode that agreeing-column workload measured 65.2×; a single changed row measured 1.99×. These are different measurement boundaries and input conditions, not a blanket claim about full Excel processing.
+
+The workbook measurements occurred during development work and are not controlled interleaved medians. The wide-workbook comparison also used different logical CPU cores on the same machine. Background load, sheet width, number of catalogues, relation count, key duplication and diagnostic output can change results. Reproduce on your workload rather than treating an observed ratio as a guarantee.
 
 The 0.0.2 development build reduces temporary copies between Python and the Blood kernel. In an isolated million-label benchmark, call time fell from **1.30 s to 0.72 s** and median process peak memory from **252 MiB to 104 MiB**, with identical group IDs. Projected join verification also avoids constructing the Cartesian product; it calculated a billion theoretical expected combinations from 3,000 synthetic source rows without materializing those combinations.
 

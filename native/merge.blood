@@ -35,7 +35,6 @@ pub fn keylens_merge_counts_v1(ids: [u64], table_ids: [u64], n_sources: u64, mut
     // One pass: validate every row, track M, and count per (table, id). The key
     // packs table * 2^32 + id, which stays inside u64 because table <= n_sources
     // <= 2^32-1 and id <= 2^32-1.
-    let counts = Map.new<u64, u64>()
     let M: u64 = 0
     for i in 0..n {
         let id = ids[i]
@@ -43,13 +42,23 @@ pub fn keylens_merge_counts_v1(ids: [u64], table_ids: [u64], n_sources: u64, mut
         if t > n_sources { return 3 }
         if id > 4294967295 { return 4 }
         if id > M { M = id }
+    }
+    if out.len() < 4u64 + 2u64 * (M + 1u64) { return 5 }
+    // Bound direct count grid by 32 MiB and observed row density (sparse or
+    // many-source domains retain the original packed-key map path).
+    if merge_dense_grid(M, n_sources, n) {
+        return keylens_merge_dense(ids, table_ids, M, n_sources, 0u64, mut out)
+    }
+    let counts = Map.new<u64, u64>()
+    for i in 0..n {
+        let id = ids[i]
+        let t = table_ids[i]
         if id != 0 {
             let key = t * 4294967296 + id
             let c = counts.lookup(key) ?? 0
             counts.insert(key, c + 1)
         }
     }
-    if out.len() < 4 + 2 * (M + 1) { return 5 }
 
     // Per display key: how many source tables carry it and the product of their
     // frequencies; the result table contributes its actual count separately.
@@ -104,7 +113,6 @@ pub fn keylens_merge_counts_v2(ids: [u64], table_ids: [u64], n_sources: u64, mod
     if n_sources == 0 { return 2 }
     if n_sources > 4294967295 { return 6 }
     if mode > 5 { return 7 }
-    let counts = Map.new<u64, u64>()
     let M: u64 = 0
     for i in 0..n {
         let id = ids[i]
@@ -112,12 +120,22 @@ pub fn keylens_merge_counts_v2(ids: [u64], table_ids: [u64], n_sources: u64, mod
         if t > n_sources { return 3 }
         if id > 4294967295 { return 4 }
         if id > M { M = id }
+    }
+    if out.len() < 4u64 + 2u64 * (M + 1u64) { return 5 }
+    // Bound direct count grid by 32 MiB and observed row density (sparse or
+    // many-source domains retain the original packed-key map path).
+    if merge_dense_grid(M, n_sources, n) {
+        return keylens_merge_dense(ids, table_ids, M, n_sources, mode, mut out)
+    }
+    let counts = Map.new<u64, u64>()
+    for i in 0..n {
+        let id = ids[i]
+        let t = table_ids[i]
         if id != 0 {
             let packed = t * 4294967296 + id
             counts.insert(packed, (counts.lookup(packed) ?? 0) + 1)
         }
     }
-    if out.len() < 4 + 2 * (M + 1) { return 5 }
     let expected = Map.new<u64, u64>()
     let actual = Map.new<u64, u64>()
     for g in 1..(M + 1) {
@@ -163,6 +181,71 @@ pub fn keylens_merge_counts_v2(ids: [u64], table_ids: [u64], n_sources: u64, mod
     }
     out[0] = se; out[1] = sa; out[2] = sm; out[3] = sx
     0
+}
+
+fn merge_dense_grid(max_id: u64, n_sources: u64, n: u64) -> bool {
+    let tables = n_sources + 1u64
+    let groups = max_id + 1u64
+    if groups > 4000000u64 / tables { return false }
+    let cells = groups * tables
+    cells / 8u64 <= n
+}
+
+fn keylens_merge_dense(ids: [u64], table_ids: [u64], max_id: u64, n_sources: u64, mode: u64, mut out: [u64]) -> i32 {
+    let stride = n_sources + 1u64
+    let counts = Vec.filled<u64>((max_id + 1u64) * stride, 0u64)
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if id != 0u64 {
+            let pos = id * stride + table_ids[i]
+            counts[pos] = counts[pos] + 1u64
+        }
+    }
+    let se = 0u64
+    let sa = 0u64
+    let sm = 0u64
+    let sx = 0u64
+    for g in 0u64..(max_id + 1u64) {
+        let base = g * stride
+        let e = 0u64
+        if mode == 0u64 {
+            e = 1u64
+            for j in 0u64..n_sources { e = e * counts[base + j] }
+        } else if mode == 1u64 {
+            e = counts[base]
+            for j in 1u64..n_sources {
+                let x = counts[base + j]
+                e = e * (if x > 0u64 { x } else { 1u64 })
+            }
+        } else if mode == 2u64 {
+            e = counts[base + n_sources - 1u64]
+            for j in 0u64..(n_sources - 1u64) {
+                let x = counts[base + j]
+                e = e * (if x > 0u64 { x } else { 1u64 })
+            }
+        } else if mode == 3u64 {
+            e = 1u64
+            let present = false
+            for j in 0u64..n_sources {
+                let x = counts[base + j]
+                if x > 0u64 { e = e * x; present = true }
+            }
+            if !present { e = 0u64 }
+        } else if mode == 4u64 {
+            e = counts[base]
+            for j in 1u64..n_sources { if counts[base + j] > 0u64 { e = 0u64 } }
+        } else {
+            e = counts[base + n_sources - 1u64]
+            for j in 0u64..(n_sources - 1u64) { if counts[base + j] > 0u64 { e = 0u64 } }
+        }
+        let a = counts[base + n_sources]
+        out[4u64 + 2u64 * g] = e
+        out[5u64 + 2u64 * g] = a
+        se = se + e; sa = sa + a
+        if e > a { sm = sm + (e-a) } else { sx = sx + (a-e) }
+    }
+    out[0u64] = se; out[1u64] = sa; out[2u64] = sm; out[3u64] = sx
+    0i32
 }
 
 test "merge v2 join modes" {
@@ -353,4 +436,21 @@ test "merge invalid args" {
     out2.push(0)
     assert keylens_merge_counts_v1(ids, tabs2, 1, mut out2) == 5 // out too small
     assert keylens_merge_counts_v1(ids, tabs2, 4294967296, mut out) == 6 // n_sources bound
+}
+
+test "merge direct grid and sparse label ids agree in every join mode" {
+    let dense: [u64; 8] = [1u64,1u64,2u64,1u64,3u64,1u64,2u64,3u64]
+    let sparse: [u64; 8] = [100u64,100u64,200u64,100u64,300u64,100u64,200u64,300u64]
+    let tabs: [u64; 8] = [0u64,0u64,0u64,1u64,1u64,2u64,2u64,2u64]
+    let x: [u64; 12] = [0u64; 12]
+    let y = Vec.filled<u64>(606u64,0u64)
+    for mode in 0u64..6u64 {
+        assert keylens_merge_counts_v2(dense,tabs,2u64,mode,mut x) == 0
+        assert keylens_merge_counts_v2(sparse,tabs,2u64,mode,mut y) == 0
+        for i in 0u64..4u64 { assert x[i] == y[i] }
+        for g in 1u64..4u64 {
+            assert x[4u64+2u64*g] == y[4u64+200u64*g]
+            assert x[5u64+2u64*g] == y[5u64+200u64*g]
+        }
+    }
 }

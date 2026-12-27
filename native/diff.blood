@@ -21,7 +21,139 @@ pub fn keylens_diff_v1(a: [u64], b: [u64], nl: u64, mut out: [u64]) -> i32 {
     for i in 0..n {
         if a[i] > maxId || b[i] > maxId { return 4 }
     }
+    let identical = true
+    for i in 0..n {
+        if a[i] != b[i] { identical = false; break }
+    }
+    // Equal columns cannot contain an (equal a, unequal b) pair. Leave any
+    // unused example capacity untouched, precisely as the generic path does.
+    if identical || nl == 0u64 || nl == n {
+        out[0] = 0u64
+        out[1] = 0u64
+        return 0i32
+    }
 
+    // Large compact, diverse domains benefit from contiguous index links.
+    // Repeated small/sparse groups retain the proven original bucket layout.
+    // This sampling only selects an implementation, never a result.
+    let many_groups = false
+    if n >= 4096u64 && n - nl >= 16u64 {
+        let stride = (n - nl) / 16u64
+        let changed = 0u64
+        let previous = 0u64
+        let max_sample = 0u64
+        for sample in 0u64..16u64 {
+            let j = nl + stride * sample
+            let key = (a[j] << 32) | b[j]
+            if key != previous { changed = changed + 1u64 }
+            if a[j] > max_sample { max_sample = a[j] }
+            if b[j] > max_sample { max_sample = b[j] }
+            previous = key
+        }
+        many_groups = changed >= 8u64 && max_sample > n/16u64 && max_sample <= n
+    }
+    if many_groups {
+        if out.len() < 4u64 {
+            out[0] = keylens_diff_count_only(a,b,nl)
+            out[1] = 0u64
+            return 0i32
+        }
+        return keylens_diff_linked(a,b,nl,mut out)
+    }
+    keylens_diff_buckets(a,b,nl,mut out)
+}
+
+fn keylens_diff_linked(a:[u64],b:[u64],nl:u64,mut out:[u64])->i32 {
+    let n = a.len()
+    // Preserve insertion order without one heap allocation for every group
+    // and every tuple. Indices start at 1; 0 is the link sentinel. The right
+    // row index is never zero on this nonempty-left path.
+    let gidOfA = Map.new<u64,u64>()
+    let bidOfKey = Map.new<u64,u64>()
+    let ghead = Vec.new<u64>(); ghead.push(0u64)
+    let gtail = Vec.new<u64>(); gtail.push(0u64)
+    let gtot = Vec.new<u64>(); gtot.push(0u64)
+    let bnext = Vec.new<u64>(); bnext.push(0u64)
+    let bval = Vec.new<u64>(); bval.push(0u64)
+    let bhead = Vec.new<u64>(); bhead.push(0u64)
+    let btail = Vec.new<u64>(); btail.push(0u64)
+    let bcount = Vec.new<u64>(); bcount.push(0u64)
+    let row_next = Vec.filled<u64>(n-nl,0u64)
+    for j in nl..n {
+        let A = a[j]
+        let B = b[j]
+        if A == 0 || B == 0 { continue }
+        let key = (A << 32) | B
+        let gid = match gidOfA.lookup(A) {
+            .Some(g) => g,
+            .None => {
+                let g = gtot.len()
+                gidOfA.insert(A,g)
+                ghead.push(0u64); gtail.push(0u64); gtot.push(0u64)
+                g
+            },
+        }
+        let bid = match bidOfKey.lookup(key) {
+            .Some(x) => x,
+            .None => {
+                let x = bcount.len()
+                bidOfKey.insert(key,x)
+                bnext.push(0u64); bval.push(B); bhead.push(0u64); btail.push(0u64); bcount.push(0u64)
+                let last = gtail[gid]
+                if last == 0u64 { ghead[gid] = x } else { bnext[last] = x }
+                gtail[gid] = x
+                x
+            },
+        }
+        let last = btail[bid]
+        if last == 0u64 { bhead[bid] = j } else { row_next[last-nl] = j }
+        btail[bid] = j
+        bcount[bid] = bcount[bid] + 1u64
+        gtot[gid] = gtot[gid] + 1u64
+    }
+    let total = 0u64
+    for i in 0u64..nl {
+        let A = a[i]
+        let B = b[i]
+        if A == 0 || B == 0 { continue }
+        if gidOfA.lookup(A) is .Some(gid) {
+            let pairs = gtot[gid]
+            let key = (A << 32) | B
+            if bidOfKey.lookup(key) is .Some(bid) { pairs = pairs - bcount[bid] }
+            total = total + pairs
+        }
+    }
+    out[0u64] = total
+    let k = (out.len()-2u64)/2u64
+    let need = if k < total { k } else { total }
+    let emitted = 0u64
+    for i in 0u64..nl {
+        if emitted >= need { break }
+        let A = a[i]
+        let B = b[i]
+        if A == 0 || B == 0 { continue }
+        if gidOfA.lookup(A) is .Some(gid) {
+            let bid = ghead[gid]
+            while bid != 0u64 && emitted < need {
+                if bval[bid] != B {
+                    let j = bhead[bid]
+                    while j != 0u64 && emitted < need {
+                        out[2u64 + 2u64 * emitted] = i
+                        out[3u64 + 2u64 * emitted] = j
+                        emitted = emitted + 1u64
+                        j = row_next[j-nl]
+                    }
+                }
+                bid = bnext[bid]
+            }
+        }
+    }
+    out[1u64] = emitted
+    0i32
+}
+
+fn keylens_diff_buckets(a:[u64],b:[u64],nl:u64,mut out:[u64])->i32 {
+    let n = a.len()
     // Bucket valid right rows: group by a, bucket by (a, b).
     let gidOfA = Map.new<u64, u64>()
     let bidOfKey = Map.new<u64, u64>()
@@ -103,6 +235,30 @@ pub fn keylens_diff_v1(a: [u64], b: [u64], nl: u64, mut out: [u64]) -> i32 {
     }
     out[1] = emitted
     0
+}
+
+/// Example budget zero: only aggregate group and tuple counts, not a row
+/// index bucket for every input. This remains sparse-safe for u32 ids.
+fn keylens_diff_count_only(a: [u64], b: [u64], nl: u64) -> u64 {
+    let ga = Map.new<u64,u64>()
+    let gp = Map.new<u64,u64>()
+    for j in nl..a.len() {
+        let x = a[j]
+        let y = b[j]
+        if x == 0u64 || y == 0u64 { continue }
+        let pair = (x << 32) | y
+        ga.insert(x, (ga.lookup(x) ?? 0u64) + 1u64)
+        gp.insert(pair, (gp.lookup(pair) ?? 0u64) + 1u64)
+    }
+    let total = 0u64
+    for i in 0u64..nl {
+        let x = a[i]
+        let y = b[i]
+        if x == 0u64 || y == 0u64 { continue }
+        let pair = (x << 32) | y
+        total = total + ((ga.lookup(x) ?? 0u64) - (gp.lookup(pair) ?? 0u64))
+    }
+    total
 }
 
 test "diff empty input" {
@@ -266,4 +422,32 @@ test "diff invalid args" {
     let b3 = Vec.new<u64>()
     b3.push(4294967295)
     assert keylens_diff_v1(a3, b3, 1, mut out) == 0
+}
+
+test "diff count only agrees with example-producing call and leaves extra capacity untouched" {
+    let a: [u64; 7] = [1u64,1u64,0u64,1u64,1u64,1u64,0u64]
+    let b: [u64; 7] = [1u64,2u64,1u64,2u64,3u64,1u64,2u64]
+    let only: [u64; 3] = [321u64; 3]
+    let examples: [u64; 14] = [321u64; 14]
+    assert keylens_diff_v1(a,b,3u64,mut only) == 0
+    assert keylens_diff_v1(a,b,3u64,mut examples) == 0
+    assert only == [4u64,0u64,321u64]
+    assert examples[0] == only[0] && examples[1] == 4u64
+}
+
+test "diff high-cardinality linked path keeps deterministic example pair order" {
+    let left = 4096u64
+    let a = Vec.with_capacity<u64>(2u64*left)
+    let b = Vec.with_capacity<u64>(2u64*left)
+    for i in 0u64..left { a.push(i+1u64); b.push(i+1u64) }
+    for i in 0u64..left {
+        a.push(i+1u64)
+        b.push(if i%17u64 == 0u64 { i+2u64 } else { i+1u64 })
+    }
+    let examples: [u64;10] = [0u64;10]
+    let count: [u64;2] = [0u64;2]
+    assert keylens_diff_v1(a,b,left,mut examples) == 0
+    assert keylens_diff_v1(a,b,left,mut count) == 0
+    assert examples == [241u64,4u64,0u64,4096u64,17u64,4113u64,34u64,4130u64,51u64,4147u64]
+    assert count == [241u64,0u64]
 }

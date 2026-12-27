@@ -20,8 +20,20 @@ namespace keylens_native
 /// wrong length.
 @export("keylens_stats_v1")
 pub fn keylens_stats_v1(ids: [u64], nl: u64, mut out: [u64]) -> i32 {
-    if nl > ids.len() {
-        return 1
+    let n = ids.len()
+    if nl > n || n > (std.u64.MAX - 4u64) / 2u64 || out.len() != 4u64 + 2u64 * n { return 1 }
+    // Label protocol emits compact positive ids. Dispatch to direct counting
+    // only for a bounded, sufficiently dense id domain; arbitrary u64 callers
+    // retain the sparse map path. Two u64 arrays, capped at 32 MiB.
+    let max_id = 0u64
+    for id in ids {
+        if id > max_id {
+            max_id = id
+            if max_id >= 2000000u64 || max_id > n { break }
+        }
+    }
+    if max_id < 2000000u64 && max_id <= n {
+        return keylens_stats_dense(ids, nl, max_id, mut out)
     }
     let freqs = Map.new<u64, (u64, u64)>()
     for i in 0..ids.len() {
@@ -34,9 +46,6 @@ pub fn keylens_stats_v1(ids: [u64], nl: u64, mut out: [u64]) -> i32 {
                 freqs.insert(id, (f.0, f.1 + 1))
             }
         }
-    }
-    if out.len() != 4 + 2 * ids.len() {
-        return 1
     }
     let pairs: u64 = 0
     let extra: u64 = 0
@@ -72,6 +81,44 @@ pub fn keylens_stats_v1(ids: [u64], nl: u64, mut out: [u64]) -> i32 {
         }
     }
     0
+}
+
+fn keylens_stats_dense(ids: [u64], nl: u64, max_id: u64, mut out: [u64]) -> i32 {
+    let left = Vec.filled<u64>(max_id + 1u64, 0u64)
+    let right = Vec.filled<u64>(max_id + 1u64, 0u64)
+    let left_dup = 0u64
+    let right_dup = 0u64
+    let pairs = 0u64
+    let extra = 0u64
+    for i in 0u64..nl {
+        let id = ids[i]
+        if id != 0u64 {
+            let prior = left[id]
+            if prior == 1u64 { left_dup = left_dup + 1u64 }
+            left[id] = prior + 1u64
+        }
+    }
+    for i in nl..ids.len() {
+        let id = ids[i]
+        if id != 0u64 {
+            let prior = right[id]
+            let l = left[id]
+            if prior == 1u64 { right_dup = right_dup + 1u64 }
+            pairs = pairs + l
+            if prior > 0u64 { extra = extra + l }
+            right[id] = prior + 1u64
+        }
+    }
+    out[0u64] = pairs
+    out[1u64] = extra
+    out[2u64] = left_dup
+    out[3u64] = right_dup
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        out[4u64 + 2u64 * i] = left[id]
+        out[5u64 + 2u64 * i] = right[id]
+    }
+    0i32
 }
 
 test "mixed sides count pairs, extras and duplicates" {
@@ -210,4 +257,15 @@ test "wrong out length returns 1" {
     let long: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     assert keylens_stats_v1(ids, 2, mut short) == 1
     assert keylens_stats_v1(ids, 2, mut long) == 1
+}
+
+test "stats sparse u64 ids agree with compact remapping and skip zero" {
+    let dense: [u64; 8] = [1u64,2u64,0u64,1u64,2u64,2u64,1u64,0u64]
+    let sparse: [u64; 8] = [std.u64.MAX,10000000000u64,0u64,std.u64.MAX,10000000000u64,
+        10000000000u64,std.u64.MAX,0u64]
+    let x: [u64; 20] = [0u64; 20]
+    let y: [u64; 20] = [1u64; 20]
+    assert keylens_stats_v1(dense,4u64,mut x) == 0
+    assert keylens_stats_v1(sparse,4u64,mut y) == 0
+    assert x == y
 }

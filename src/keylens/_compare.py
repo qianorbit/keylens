@@ -92,15 +92,40 @@ def compare(cells, nleft, modes, max_examples):
             raise ValueError("modes[%r] must be a list of %d ids, got %s"
                              % (name, n, type(raw).__name__))
         for idx, value in enumerate(raw):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError("modes[%r][%d] must be a non-negative int, got %r"
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value >= _native.MAX_ID:
+                raise ValueError("modes[%r][%d] must be a non-negative int below the native id limit, got %r"
                                  % (name, idx, value))
         positive[name] = [value + 1 for value in raw]
     available = [name for name in _MODE_NAMES if name in positive]
 
+    # In a clean workbook the display groups and imported groups frequently
+    # describe the exact same partition. Compare the complete ID columns,
+    # not their totals or a sample: the equality proof permits reuse of
+    # the native group result and proves there can be no differing row pair.
+    # Imported ids are shifted one to reserve the null id; a display with
+    # unknown (0) entries is not eligible for the display-offset shortcut.
+    shifted_display = [v + 1 for v in display] if 0 not in display else None
+    display_equivalent = {
+        name: positive[name] == display
+        or (shifted_display is not None and positive[name] == shifted_display)
+        for name in available
+    }
     group_stats = {"display": _native.stats(display, nleft)}
+    representatives = {}
     for name in available:
-        group_stats[name] = _native.stats(positive[name], nleft)
+        previous = next((other for other in representatives
+                         if positive[name] == positive[other]), None)
+        if display_equivalent[name]:
+            prior = "display"
+        else:
+            prior = previous
+        if prior is None:
+            group_stats[name] = _native.stats(positive[name], nleft)
+        else:
+            # Independent lists of immutable count pairs preserve report isolation.
+            shared = group_stats[prior]
+            group_stats[name] = dict(shared, counts=shared["counts"].copy())
+        representatives[name] = previous
 
     profiles = {"display": (display, group_stats["display"]["counts"])}
     for name in available:
@@ -109,25 +134,36 @@ def compare(cells, nleft, modes, max_examples):
     false_diff = {}
     missed_diff = {}
     for name in available:
-        false_diff[name] = _native.diff(positive[name], display, nleft, max_examples)
-        missed_diff[name] = _native.diff(display, positive[name], nleft, max_examples)
-
-    joint = None
-    if len(available) == 2:
-        joint = _joint_ids(positive[available[0]], positive[available[1]])
-        joint_false_total = _native.diff(joint, display, nleft, 0)[0]
-        joint_missed_total = _native.diff(display, joint, nleft, 0)[0]
+        if display_equivalent[name]:
+            false_diff[name] = (0, [])
+            missed_diff[name] = (0, [])
+        elif representatives[name] is not None:
+            prior = representatives[name]
+            false_diff[name] = false_diff[prior]
+            missed_diff[name] = missed_diff[prior]
+        else:
+            false_diff[name] = _native.diff(positive[name], display, nleft, max_examples)
+            missed_diff[name] = _native.diff(display, positive[name], nleft, max_examples)
 
     if not available:
         false_total = None
         missed_total = None
-    elif joint is not None:
-        false_total = false_diff[available[0]][0] + false_diff[available[1]][0] - joint_false_total
-        missed_total = joint_missed_total
-    else:
+    elif len(available) == 1:
         only = available[0]
         false_total = false_diff[only][0]
         missed_total = missed_diff[only][0]
+    else:
+        first, second = available
+        if positive[first] == positive[second] or display_equivalent[second]:
+            false_total, missed_total = false_diff[first][0], missed_diff[first][0]
+        elif display_equivalent[first]:
+            false_total, missed_total = false_diff[second][0], missed_diff[second][0]
+        else:
+            joint = _joint_ids(positive[first], positive[second])
+            joint_false_total = _native.diff(joint, display, nleft, 0)[0]
+            joint_missed_total = _native.diff(display, joint, nleft, 0)[0]
+            false_total = false_diff[first][0] + false_diff[second][0] - joint_false_total
+            missed_total = joint_missed_total
 
     # only indeterminate rows are excluded; blank-key rows keep a unique display id
     excluded = sum(1 for display_id in display if display_id == 0)

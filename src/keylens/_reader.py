@@ -52,13 +52,15 @@ import datetime as _dt
 import json
 import math
 import os
+from dataclasses import dataclass
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
 
-__all__ = ["read_inputs"]
+__all__ = ["read_inputs", "prepare_input", "read_prepared"]
 
 MODES = ("default", "str")
 _MAX_SIG_DIGITS = 15
@@ -293,14 +295,15 @@ def _read_evidence(path, sheet, key, measure=None):
         wb.close()
 
 
-def _read_mode_values(path, sheet, key, mode, kept_rows, last_nonempty, key_cols):
+def _read_mode_values(path, sheet, key, mode, kept_rows, last_nonempty, key_cols, *, excel=None):
     """pandas read for one mode. Returns the kept key Series (dtype preserved)."""
     fname = os.path.basename(str(path))
     if mode not in MODES:
         raise ValueError("unknown mode '%s'" % mode)
     # Ignore trailing styles but not actual rows, including those with blank keys.
-    df = pd.read_excel(path, sheet_name=sheet, nrows=last_nonempty - 1,
-                       dtype=str if mode == "str" else None)
+    opts = {"sheet_name": sheet, "nrows": last_nonempty - 1,
+            "dtype": str if mode == "str" else None}
+    df = pd.read_excel(path, **opts) if excel is None else excel.parse(**opts)
     keys = key if isinstance(key, (tuple, list)) else (key,)
     if len(df) < last_nonempty - 1:
         raise _RowMisalignmentError("row misalignment in %s (mode '%s'): pandas produced %d rows but the sheet uses %d"
@@ -313,25 +316,247 @@ def _read_mode_values(path, sheet, key, mode, kept_rows, last_nonempty, key_cols
     return frame if len(keys) > 1 else frame.iloc[:, 0]
 
 
-def _group_ids(left_series, right_series):
-    """Real pd.merge compatibility gate, then shared cross-table numbering via factorize."""
+# The pandas 2.x merge compatibility gate explicitly continues when two
+# non-categorical dtypes are equal. Restrict the fast path to these concrete
+# NumPy dtypes produced by Excel inference, never heterogeneous objects,
+# extension arrays, coercions, or different dtypes.
+_MERGE_SAFE_DTYPES = frozenset(np.dtype(name) for name in (
+    "bool", "int64", "uint64", "float64", "datetime64[ns]", "timedelta64[ns]",
+))
+
+
+def _same_primitive_dtype(left, right):
+    return isinstance(left, np.dtype) and left in _MERGE_SAFE_DTYPES and left == right
+
+
+def _skip_merge_gate(left, right):
+    if isinstance(left, pd.DataFrame):
+        return (isinstance(right, pd.DataFrame) and left.columns.equals(right.columns)
+                and all(_same_primitive_dtype(a, b) for a, b in zip(left.dtypes, right.dtypes)))
+    return isinstance(right, pd.Series) and _same_primitive_dtype(left.dtype, right.dtype)
+
+
+def _group_ids(left_series, right_series, *, skip_gate=None):
+    """Check pandas dtype compatibility, then factorize the combined pair."""
+    if skip_gate is None:
+        skip_gate = _skip_merge_gate(left_series, right_series)
     if isinstance(left_series, pd.DataFrame):
         keys = list(left_series.columns)
-        left_reps = left_series.drop_duplicates()
-        right_reps = right_series.drop_duplicates()
-        left_reps.merge(right_reps, on=keys, how="inner", sort=False)
+        if not skip_gate:
+            left_reps = left_series.drop_duplicates()
+            right_reps = right_series.drop_duplicates()
+            left_reps.merge(right_reps, on=keys, how="inner", sort=False)
         combined = pd.concat([left_series, right_series], ignore_index=True)
         tuples = [tuple(None if pd.isna(v) else v for v in row) for row in combined.itertuples(index=False, name=None)]
         codes, _uniques = pd.factorize(pd.Series(tuples, dtype=object))
         return [int(code) + 1 if code >= 0 else 0 for code in codes.tolist()]
-    left_reps = left_series.drop_duplicates().to_frame(name="_key")
-    right_reps = right_series.drop_duplicates().to_frame(name="_key")
-    # Real merge: raises ValueError for incompatible key dtypes (datetime vs object,
-    # int vs non-numeric text, ...), failing the mode. Result intentionally not saved.
-    left_reps.merge(right_reps, on="_key", how="inner", sort=False)
+    if not skip_gate:
+        left_reps = left_series.drop_duplicates().to_frame(name="_key")
+        right_reps = right_series.drop_duplicates().to_frame(name="_key")
+        # Preserve pandas' actual coercion, warnings and failures for every
+        # dtype combination not proven compatible above.
+        left_reps.merge(right_reps, on="_key", how="inner", sort=False)
     combined = pd.concat([left_series, right_series], ignore_index=True)
     codes, _uniques = pd.factorize(combined)
     return [int(code) + 1 if code >= 0 else 0 for code in codes.tolist()]
+
+
+def _key_names(key):
+    keys = key if isinstance(key, (tuple, list)) else (key,)
+    if not keys or any(not isinstance(name, str) or not name.strip() for name in keys) or len(set(keys)) != len(keys):
+        raise ValueError("key must be a non-empty string or unique sequence of non-empty strings")
+    return tuple(keys)
+
+
+def _check_measure(name, label):
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError("%s must be a non-empty column name or None" % label)
+
+
+@dataclass(frozen=True)
+class _ModeFailure:
+    """A deferred parse failure without a traceback retaining workbook memory."""
+
+    name: str
+    message: str
+    misalignment: bool
+
+    @classmethod
+    def from_exception(cls, exc):
+        return cls(type(exc).__name__, str(exc), isinstance(exc, _RowMisalignmentError))
+
+    def describe(self, mode):
+        return "mode '%s' failed: %s: %s" % (mode, self.name, self.message)
+
+
+@dataclass(frozen=True)
+class _ModeValues:
+    # Private, read-only-by-convention pandas objects; group IDs are never
+    # cached across pairs, since pandas dtype compatibility is pair-specific.
+    values: object
+    imported: tuple
+    nulls: tuple
+    exact_strings: tuple
+    composite_keys: tuple | None
+
+
+@dataclass(frozen=True)
+class _PreparedInput:
+    """Call-local projection. Never cache on disk or across public calls."""
+
+    keys: tuple
+    cells: tuple
+    modes: dict
+
+
+def _exact_string_column(series):
+    # Object dtype alone is not a proof: it may contain numbers, missing
+    # sentinels, or arbitrary objects. Check the original raw values once,
+    # never their JSON-safe projections. Only exact built-in str qualify.
+    return (series.dtype == np.dtype("object") and len(series) > 0
+            and all(type(value) is str for value in series))
+
+
+def _mode_projection(vals):
+    if isinstance(vals, pd.DataFrame):
+        imported, nulls, raw_keys = [], [], []
+        exact = tuple(_exact_string_column(vals.iloc[:, i]) for i in range(len(vals.columns)))
+        keep_keys = all(text or (isinstance(d, np.dtype) and d in _MERGE_SAFE_DTYPES)
+                        for d, text in zip(vals.dtypes, exact))
+        for parts in vals.itertuples(index=False, name=None):
+            imported.append(tuple(_json_safe(v) for v in parts))
+            normalized = tuple(None if pd.isna(v) else v for v in parts)
+            if keep_keys:
+                raw_keys.append(normalized)
+            nulls.append(any(v is None for v in normalized))
+        return _ModeValues(vals, tuple(imported), tuple(nulls), exact,
+                           tuple(raw_keys) if keep_keys else None)
+    return _ModeValues(vals, tuple(_json_safe(v) for v in vals), (), (_exact_string_column(vals),), None)
+
+
+def _prepared_skip_gate(left, right):
+    """Only mutually proven equal primitive or exact-string columns qualify."""
+    a, b = left.values, right.values
+    if isinstance(a, pd.DataFrame):
+        if not isinstance(b, pd.DataFrame) or not a.columns.equals(b.columns):
+            return False
+        ad, bd = tuple(a.dtypes), tuple(b.dtypes)
+    elif isinstance(a, pd.Series) and isinstance(b, pd.Series):
+        ad, bd = (a.dtype,), (b.dtype,)
+    else:
+        return False
+    return all(
+        _same_primitive_dtype(x, y)
+        or (x == y == np.dtype("object") and ls and rs)
+        for x, y, ls, rs in zip(ad, bd, left.exact_strings, right.exact_strings)
+    )
+
+
+def _prepared_group_ids(left, right):
+    skip = _prepared_skip_gate(left, right)
+    if skip and left.composite_keys is not None and right.composite_keys is not None:
+        # Exact same concrete dtypes imply no pair-specific concat coercion.
+        # Normalize the source row tuples once during preparation, then
+        # factorize the two original row sequences in their combined order.
+        combined = pd.Series(left.composite_keys + right.composite_keys, dtype=object)
+        codes, _uniques = pd.factorize(combined)
+        return [int(code) + 1 if code >= 0 else 0 for code in codes.tolist()]
+    # Mixed/extension/incompatible dtypes still require pandas concat and
+    # normalization after its pair-specific type coercion.
+    return _group_ids(left.values, right.values, skip_gate=skip)
+
+
+def _prepare_modes(path, sheet, keys, info):
+    outcomes = {}
+    try:
+        # Reuse the same open pandas workbook across both independent import
+        # modes. Each mode still performs its own dtype inference.
+        with pd.ExcelFile(path) as excel:
+            for mode in MODES:
+                try:
+                    vals = _read_mode_values(path, sheet, keys, mode, info["kept_rows"],
+                                             info["last_nonempty"], info["key_cols"], excel=excel)
+                    outcomes[mode] = _mode_projection(vals)
+                except Exception as exc:
+                    outcomes[mode] = _ModeFailure.from_exception(exc)
+    except Exception as exc:
+        failure = _ModeFailure.from_exception(exc)
+        for mode in MODES:
+            outcomes.setdefault(mode, failure)
+    return _PreparedInput(keys, tuple(info["cells"]), outcomes)
+
+
+def prepare_input(path, sheet, key, measure=None):
+    """Prepare a single workbook/sheet for repeated pair comparisons.
+
+    Structural errors raise during the source evidence pass. Parse errors are
+    captured for later pair-specific evaluation, just like read_inputs. This
+    object is private to one operation, not a persistent cache of a mutable file.
+    """
+    keys = _key_names(key)
+    _check_measure(measure, "measure")
+    _check_input_path(path)
+    return _prepare_modes(path, sheet, keys, _read_evidence(path, sheet, keys, measure))
+
+
+def _clone_cell(cell):
+    # All openpyxl/pandas evidence values in this structure are strict JSON
+    # primitives. Detach every nested mutable container before exposing a pair.
+    copy = dict(cell)
+    copy["components"] = [dict(part) for part in cell["components"]]
+    copy["imported"] = {m: None for m in MODES}
+    if "_measure" in cell:
+        copy["_measure"] = dict(cell["_measure"])
+    return copy
+
+
+def _attach_mode(rows, projection, mode):
+    if projection.nulls:
+        for cell, parts, missing in zip(rows, projection.imported, projection.nulls):
+            cell["imported"][mode] = list(parts)
+            if missing:
+                cell.setdefault("_null_modes", []).append(mode)
+    else:
+        for cell, value in zip(rows, projection.imported):
+            cell["imported"][mode] = value
+
+
+def _read_pair(left, right, *, detach):
+    # One-shot read_inputs owns both fresh preparations exclusively, so it
+    # can avoid cloning their evidence. Reused inputs always detach records.
+    if detach:
+        rows = ([_clone_cell(cell) for cell in left.cells],
+                [_clone_cell(cell) for cell in right.cells])
+    else:
+        rows = (list(left.cells), list(right.cells))
+    modes, errors = {}, {}
+    for mode in MODES:
+        a, b = left.modes[mode], right.modes[mode]
+        # Preserve the old left-before-right mode error priority. A failed
+        # parse leaves both sides' imported evidence unset for that mode.
+        failure = a if isinstance(a, _ModeFailure) else b if isinstance(b, _ModeFailure) else None
+        if failure is not None:
+            if failure.misalignment:
+                raise _RowMisalignmentError(failure.message)
+            errors[mode] = failure.describe(mode)
+            continue
+        try:
+            _attach_mode(rows[0], a, mode)
+            _attach_mode(rows[1], b, mode)
+            modes[mode] = _prepared_group_ids(a, b)
+        except _RowMisalignmentError:
+            raise
+        except Exception as exc:
+            errors[mode] = _ModeFailure.from_exception(exc).describe(mode)
+    return rows[0] + rows[1], len(rows[0]), modes, errors
+
+
+def read_prepared(left, right, key):
+    """Rebuild one pair from prepared inputs as fresh legacy reader records."""
+    keys = _key_names(key)
+    if left.keys != keys or right.keys != keys:
+        raise ValueError("prepared input keys do not match requested keys")
+    return _read_pair(left, right, detach=True)
 
 
 def read_inputs(left, right, key, left_sheet, right_sheet, *, left_measure=None,
@@ -342,53 +567,15 @@ def read_inputs(left, right, key, left_sheet, right_sheet, *, left_measure=None,
     row on that side has the exact source measure cell in its "_measure" field.
     The measure does not affect pandas key grouping or which rows are kept.
     """
-    keys = key if isinstance(key, (tuple, list)) else (key,)
-    if not keys or any(not isinstance(name, str) or not name.strip() for name in keys) or len(set(keys)) != len(keys):
-        raise ValueError("key must be a non-empty string or unique sequence of non-empty strings")
-    key = keys[0] if isinstance(key, str) else tuple(keys)
+    keys = _key_names(key)
+    _check_measure(left_measure, "left_measure")
+    _check_measure(right_measure, "right_measure")
 
-    measures = {"left": left_measure, "right": right_measure}
-    for side, name in measures.items():
-        if name is not None and (not isinstance(name, str) or not name.strip()):
-            raise ValueError("%s_measure must be a non-empty column name or None" % side)
-
-    sides = (("left", left, left_sheet), ("right", right, right_sheet))
-    info = {}
-    for side, path, sheet in sides:
-        _check_input_path(path)
-        info[side] = _read_evidence(path, sheet, key, measures[side])
-
-    cells = []
-    nleft = 0
-    for side, _p, _s in sides:
-        cells.extend(info[side]["cells"])
-        if side == "left":
-            nleft = len(info[side]["cells"])
-
-    modes = {}
-    errors = {}
-    for mode in MODES:
-        try:
-            side_values = {}
-            for side, path, sheet in sides:
-                side_values[side] = _read_mode_values(path, sheet, key, mode,
-                                                      info[side]["kept_rows"], info[side]["last_nonempty"],
-                                                      info[side]["key_cols"])
-            for side, _p, _s in sides:
-                vals = side_values[side]
-                rows = info[side]["cells"]
-                if isinstance(vals, pd.DataFrame):
-                    for cell, parts in zip(rows, vals.itertuples(index=False, name=None)):
-                        cell["imported"][mode] = [_json_safe(v) for v in parts]
-                        if any(pd.isna(v) for v in parts):
-                            cell.setdefault("_null_modes", []).append(mode)
-                else:
-                    for cell, value in zip(rows, vals):
-                        cell["imported"][mode] = _json_safe(value)
-            modes[mode] = _group_ids(side_values["left"], side_values["right"])
-        except _RowMisalignmentError:
-            raise
-        except Exception as exc:
-            errors[mode] = "mode '%s' failed: %s: %s" % (mode, type(exc).__name__, exc)
-
-    return cells, nleft, modes, errors
+    # Structural evidence errors retain priority over per-mode errors on
+    # either side. No reusable objects escape this single-pair operation.
+    _check_input_path(left)
+    left_info = _read_evidence(left, left_sheet, keys, left_measure)
+    _check_input_path(right)
+    right_info = _read_evidence(right, right_sheet, keys, right_measure)
+    return _read_pair(_prepare_modes(left, left_sheet, keys, left_info),
+                      _prepare_modes(right, right_sheet, keys, right_info), detach=False)

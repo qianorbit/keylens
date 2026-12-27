@@ -176,8 +176,8 @@ def _save_risk(issues, risk_counts, risk_saved, max_examples, code, modes, left,
         issues.append({
             "code": code,
             "modes": modes,
-            "left": left,
-            "right": right,
+            "left": _side(left) if left is not None else None,
+            "right": _side(right) if right is not None else None,
             "reason": reason,
         })
 
@@ -306,7 +306,13 @@ def audit(left, right, *, key, left_sheet=0, right_sheet=0, max_examples=20):
     """
     _check_key(key)
     _check_max_examples(max_examples)
-    cells, nleft, modes, errors = read_inputs(left, right, key, left_sheet, right_sheet)
+    inputs = read_inputs(left, right, key, left_sheet, right_sheet)
+    return _audit_from_inputs(inputs, max_examples)
+
+
+def _audit_from_inputs(inputs, max_examples):
+    """Build precisely the same report from an already-read input pair."""
+    cells, nleft, modes, errors = inputs
     summary, pairs, profiles = compare(cells, nleft, modes, max_examples)
 
     mode_names = list(summary["modes"])
@@ -329,9 +335,8 @@ def audit(left, right, *, key, left_sheet=0, right_sheet=0, max_examples=20):
 
     # 2) 来源风险与前导零风险（单元格级，不影响匹配总数）
     for index, cell in enumerate(cells):
-        side = _side(cell)
-        left_cell = side if index < nleft else None
-        right_cell = side if index >= nleft else None
+        left_cell = cell if index < nleft else None
+        right_cell = cell if index >= nleft else None
         risk = cell["risk"]
         if risk in CELL_RISK_CODES:
             _save_risk(
@@ -361,8 +366,8 @@ def audit(left, right, *, key, left_sheet=0, right_sheet=0, max_examples=20):
             freq_row = first_left.get(group_id, first_right.get(group_id))
             left_freq, right_freq = counts[freq_row]
             if left_freq > 1 or right_freq > 1:
-                left_side = _side(cells[first_left[group_id]]) if group_id in first_left else None
-                right_side = _side(cells[first_right[group_id]]) if group_id in first_right else None
+                left_side = cells[first_left[group_id]] if group_id in first_left else None
+                right_side = cells[first_right[group_id]] if group_id in first_right else None
                 _save_risk(
                     issues, risk_counts, risk_saved, max_examples,
                     "DUPLICATE_KEY", [profile_name], left_side, right_side,
@@ -389,7 +394,7 @@ def audit(left, right, *, key, left_sheet=0, right_sheet=0, max_examples=20):
             elif gid in left_nulls:
                 _save_risk(
                     issues, risk_counts, risk_saved, max_examples, "NULL_MATCH",
-                    [mode_name], _side(cells[left_nulls[gid]]), _side(cells[i]),
+                    [mode_name], cells[left_nulls[gid]], cells[i],
                     _RISK_TEXT["NULL_MATCH"],
                 )
                 break

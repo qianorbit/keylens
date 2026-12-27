@@ -36,6 +36,10 @@ pub fn keylens_labels_v1(meta: [u64], data: [u8], mut out: [u64]) -> i32 {
 
     // display bytes -> group id; ids start at 1 so 0 means "not seen yet".
     let groups = Map.new<Vec<u8>, u64>()
+    // Small displayed identifiers fit losslessly in one machine word with
+    // a length prefix. No allocated byte vector or hash of heap storage is
+    // needed for these common text and zero-padded numeric keys.
+    let short_groups = Map.new<u64, u64>()
     let nextId: u64 = 1
     for i in 0..n {
         let kind = meta[i * 4]
@@ -56,6 +60,23 @@ pub fn keylens_labels_v1(meta: [u64], data: [u8], mut out: [u64]) -> i32 {
             if kind == 2 {
                 if len == 0 { return 3 } // An empty digit string is not a number.
                 if width > 32767 { return 5 } // Bound the padding allocation.
+            }
+            let display_len = if kind == 2 && width > len { width } else { len }
+            if display_len <= 7u64 {
+                let packed = display_len
+                for _ in 0u64..(display_len - len) { packed = (packed << 8) | 48u64 }
+                for j in 0u64..len {
+                    let c = data[off+j]
+                    if kind == 2 && (c < 48u8 || c > 57u8) { return 3 }
+                    packed = (packed << 8) | c.to_u64()
+                }
+                let id = short_groups.lookup(packed) ?? 0u64
+                if id == 0u64 {
+                    short_groups.insert(packed, nextId)
+                    out[i] = nextId
+                    nextId = nextId + 1u64
+                } else { out[i] = id }
+                continue
             }
             let disp = Vec.new<u8>()
             if kind == 2 && width > len {
@@ -217,4 +238,17 @@ test "labels integer boundary widths" {
     let outBig = Vec.new<u64>()
     outBig.push(0)
     assert keylens_labels_v1(metaBig, data2, mut outBig) == 5
+}
+
+test "labels packed short ids preserve byte lengths, display padding and long groups" {
+    // text bytes [0] and [0,0] must not collide, padding must merge with
+    // equal display text, and length-8 strings still use the long-key path.
+    let meta: [u64; 28] = [1u64,0u64,1u64,0u64, 1u64,1u64,2u64,0u64,
+        1u64,3u64,1u64,0u64, 2u64,4u64,1u64,7u64, 1u64,5u64,7u64,0u64,
+        2u64,12u64,1u64,8u64, 1u64,13u64,8u64,0u64]
+    let data: [u8; 21] = [0u8,0u8,0u8,0u8,49u8,48u8,48u8,48u8,48u8,48u8,48u8,49u8,
+        49u8,48u8,48u8,48u8,48u8,48u8,48u8,48u8,49u8]
+    let out: [u64; 7] = [0u64; 7]
+    assert keylens_labels_v1(meta,data,mut out) == 0
+    assert out == [1u64,2u64,1u64,3u64,3u64,4u64,4u64]
 }

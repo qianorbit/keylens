@@ -21,19 +21,68 @@ pub fn keylens_impact_v1(display: [u64], mode: [u64], weights: [u64], nl: u64, m
     if mode.len() != n || weights.len() != n || nl > n { return 1 }
     if nl > (std.u64.MAX - 6u64) / 3u64 { return 1 }
     if out.len() != 6u64 + 3u64 * nl { return 1 }
+    let same_ids = true
+    let max_id = 0u64
+    let max_mode = 0u64
     for i in 0..n {
-        if display[i] == 0u64 || display[i] > 4294967295u64 || mode[i] == 0u64 || mode[i] > 4294967295u64 { return 2 }
+        let d = display[i]
+        let m = mode[i]
+        if d == 0u64 || d > 4294967295u64 || m == 0u64 || m > 4294967295u64 { return 2 }
+        if d != m { same_ids = false }
+        if d > max_id { max_id = d }
+        if m > max_mode { max_mode = m }
     }
     try {
-        let values = impact_compute(display, mode, weights, nl)?
+        let values = if same_ids { impact_identical(display, weights, nl, max_id)? }
+            else { impact_compute(display, mode, weights, nl, max_id, max_mode)? }
         for i in 0..values.len() { out[i] = values[i] }
         0i32
     } catch { std.Overflow { .. } => 3i32 }
 }
 
+/// Exactly identical ID columns share one grouping and one product per
+/// order. Use a bounded direct table for dense labels, and preserve sparse
+/// u32 support through a map. Still check every right sum and left product.
+fn impact_identical(ids: [u64], weights: [u64], nl: u64, max_id: u64) -> Vec<u64> fails { std.Overflow } {
+    let dense = max_id < 2000000u64 && max_id <= ids.len()
+    let prices = Vec.filled<u64>(if dense { max_id + 1u64 } else { 0u64 }, 0u64)
+    let sparse = Map.new<u64, u64>()
+    for j in nl..ids.len() {
+        let id = ids[j]
+        if dense { prices[id] = prices[id].checked_add(weights[j])? }
+        else { sparse.insert(id, (sparse.lookup(id) ?? 0u64).checked_add(weights[j])?) }
+    }
+    let staged = Vec.with_capacity<u64>(6u64 + 3u64 * nl)
+    for _ in 0..6 { staged.push(0u64) }
+    let total = 0u64
+    for i in 0..nl {
+        let id = ids[i]
+        let price = if dense { prices[id] } else { sparse.lookup(id) ?? 0u64 }
+        let value = weights[i].checked_mul(price)?
+        total = total.checked_add(value)?
+        staged.push(value)
+        staged.push(value)
+        staged.push(value)
+    }
+    staged[0] = total
+    staged[1] = total
+    staged[2] = total
+    staged
+}
+
 /// Accumulate group price sums, compute each order row's exposure, and only
 /// publish the staged values after even the combined gross change is checked.
-fn impact_compute(display: [u64], mode: [u64], weights: [u64], nl: u64) -> Vec<u64> fails { std.Overflow } {
+fn impact_compute(display: [u64], mode: [u64], weights: [u64], nl: u64, max_id: u64, max_mode: u64) -> Vec<u64> fails { std.Overflow } {
+    // Direct bounded marginal tables and an optional dense tuple grid make
+    // compact ID inputs allocation-efficient. Sparse and high-cardinality
+    // tuples use the original hash maps. Each group still gets checked sums.
+    let dense_d = max_id < 2000000u64 && max_id <= display.len()
+    let dense_m = max_mode < 2000000u64 && max_mode <= display.len()
+    let stride = max_mode + 1u64
+    let dense_pair = dense_d && dense_m && (max_id + 1u64) <= 2000000u64 / stride && ((max_id + 1u64) * stride) / 8u64 <= display.len()
+    let dprices = Vec.filled<u64>(if dense_d { max_id + 1u64 } else { 0u64 }, 0u64)
+    let mprices = Vec.filled<u64>(if dense_m { max_mode + 1u64 } else { 0u64 }, 0u64)
+    let pprices = Vec.filled<u64>(if dense_pair { (max_id + 1u64)*stride } else { 0u64 }, 0u64)
     let expected_prices = Map.new<u64, u64>()
     let imported_prices = Map.new<u64, u64>()
     let common_prices = Map.new<u64, u64>()
@@ -42,9 +91,14 @@ fn impact_compute(display: [u64], mode: [u64], weights: [u64], nl: u64) -> Vec<u
         let d = display[j]
         let m = mode[j]
         let pair = (d << 32) | m
-        expected_prices.insert(d, (expected_prices.lookup(d) ?? 0u64).checked_add(weight)?)
-        imported_prices.insert(m, (imported_prices.lookup(m) ?? 0u64).checked_add(weight)?)
-        common_prices.insert(pair, (common_prices.lookup(pair) ?? 0u64).checked_add(weight)?)
+        if dense_d { dprices[d] = dprices[d].checked_add(weight)? }
+        else { expected_prices.insert(d, (expected_prices.lookup(d) ?? 0u64).checked_add(weight)?) }
+        if dense_m { mprices[m] = mprices[m].checked_add(weight)? }
+        else { imported_prices.insert(m, (imported_prices.lookup(m) ?? 0u64).checked_add(weight)?) }
+        if dense_pair {
+            let index = d * stride + m
+            pprices[index] = pprices[index].checked_add(weight)?
+        } else { common_prices.insert(pair, (common_prices.lookup(pair) ?? 0u64).checked_add(weight)?) }
     }
     let staged = Vec.with_capacity<u64>(6u64 + 3u64 * nl)
     for _ in 0..6 { staged.push(0u64) }
@@ -56,9 +110,12 @@ fn impact_compute(display: [u64], mode: [u64], weights: [u64], nl: u64) -> Vec<u
         let d = display[i]
         let m = mode[i]
         let pair = (d << 32) | m
-        let expected = quantity.checked_mul(expected_prices.lookup(d) ?? 0u64)?
-        let imported = quantity.checked_mul(imported_prices.lookup(m) ?? 0u64)?
-        let common = quantity.checked_mul(common_prices.lookup(pair) ?? 0u64)?
+        let ep = if dense_d { dprices[d] } else { expected_prices.lookup(d) ?? 0u64 }
+        let mp = if dense_m { mprices[m] } else { imported_prices.lookup(m) ?? 0u64 }
+        let cp = if dense_pair { pprices[d*stride+m] } else { common_prices.lookup(pair) ?? 0u64 }
+        let expected = quantity.checked_mul(ep)?
+        let imported = quantity.checked_mul(mp)?
+        let common = quantity.checked_mul(cp)?
         staged.push(expected)
         staged.push(imported)
         staged.push(common)
@@ -149,4 +206,17 @@ test "impact: a billion hypothetical join pairs do not materialize" {
     assert out[3] == 0u64 && out[4] == 0u64 && out[5] == 0u64
     assert out[6] == 350000u64
     assert out[out.len()-1u64] == 350000u64
+}
+
+test "impact dense price grid and sparse mapped ids preserve exact outcomes" {
+    let d: [u64; 5] = [1u64,2u64,1u64,2u64,3u64]
+    let m: [u64; 5] = [2u64,1u64,2u64,2u64,1u64]
+    let ds: [u64; 5] = [4000000000u64,3000000000u64,4000000000u64,3000000000u64,2000000000u64]
+    let ms: [u64; 5] = [3000000000u64,4000000000u64,3000000000u64,3000000000u64,4000000000u64]
+    let weights: [u64; 5] = [3u64,17u64,6u64,8u64,10u64]
+    let x: [u64; 12] = [0u64; 12]
+    let y: [u64; 12] = [0u64; 12]
+    assert keylens_impact_v1(d,m,weights,2u64,mut x) == 0
+    assert keylens_impact_v1(ds,ms,weights,2u64,mut y) == 0
+    assert x == y
 }

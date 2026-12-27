@@ -27,6 +27,17 @@ Displayed identity must actually be the stated business rule. If `00123` and `12
 
 Existing platforms can implement similar functionality using custom controls. The primary sources establish the workflow and representation problem, not the frequency of incidents, market size, willingness to pay, or an absolute world-first.
 
+## The recurring multi-workbook opportunity
+
+A second narrow workflow is repeatedly reconciling many supplier sheets and alternative product catalogues before accepting the next published master. For a known authoritative master, check each feed against that master. For peer-to-peer consistency across every source, an all-pairs workflow requires N(N−1)/2 relations. Those are different business controls; all-pairs should not be used simply to report a higher performance ratio.
+
+Relevant official techniques already exist:
+
+- [Power Query merge queries](https://learn.microsoft.com/en-us/power-query/merge-queries-overview) emphasizes matching column types and composite selection order. [Repeated query evaluations](https://learn.microsoft.com/en-us/power-query/multiple-queries) explains how additional source requests can arise. [Table.Buffer](https://learn.microsoft.com/en-us/powerquery-m/table-buffer) can help some workflows but may make others slower due to buffering cost or lost downstream folding.
+- [pandas IO guidance](https://pandas.pydata.org/docs/user_guide/io.html) describes ExcelFile reuse for multiple reads; [openpyxl optimized modes](https://openpyxl.readthedocs.io/en/stable/optimized.html) demonstrate streaming read-only processing and lower memory usage.
+
+KeyLens applies the reuse principle to workbook-origin **evidence** and import semantics, without claiming to outperform all Power Query transformations. Reusing logical source preparation inside one audit call avoids repeatedly doing the same expensive workbook preparation for each comparison. It does not skip comparison-specific joins or use a persistent cache. With equally sized files, master-versus-all-candidates does not offer the same theoretical IO reduction as all-pairs; the actual benefit depends on file size, complexity, the required relation set and report construction. A recurring customer with many source files and validated display conventions is a more relevant pilot candidate than a single ad hoc spreadsheet.
+
 ## First buyer hypothesis
 
 Start with a recurring procurement or inventory reconciliation delivered as Excel: a business analyst receives a supplier catalogue, maps purchase-order quantities to unit prices, and sends a reviewed output to finance or an operations lead. Their existing pandas/Excel scripts and row-count checks should remain in place.

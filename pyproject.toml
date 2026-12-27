@@ -36,6 +36,7 @@ include = [
     "native/*.blood",
     "tests/*.py",
     "examples/*.py",
+    "benchmarks/*.py",
     "examples/*.xlsx",
     "src/keylens/*.py",
     "README.md",

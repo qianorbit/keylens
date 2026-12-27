@@ -1,16 +1,13 @@
 # -*- coding: utf-8 -*-
 """keylens._multi — 多表比较工作流：基准对比与全表两两对比。
 
-在旧 keylens.audit（单表对审计）之上提供两种多表工作流：
+在旧 keylens.audit（单表对审计）之上提供两种多表工作流，每次调用只准备一次相同来源：
 
 * audit_baseline(tables, *, reference, key, max_examples=20)：
-  对每个非基准表按输入顺序与基准表比较，调用
-  audit(reference.path, candidate.path, key=key, left_sheet=reference.sheet,
-  right_sheet=candidate.sheet, max_examples=max_examples)；左标签=基准，
+  对每个非基准表按输入顺序与基准表比较，使用单表对审计的结果计算；左标签=基准，
   右标签=候选；
 * audit_all_pairs(tables, *, key, max_examples=20)：
-  按映射顺序取所有 i<j 的唯一无序对，左=较早表、右=较晚表，同样调用
-  旧 audit。
+  按映射顺序取所有 i<j 的唯一无序对，左=较早表、右=较晚表，各对独立计算结果。
 
 两者都返回 MultiTableReport，聚合每个 TableComparison（单表对
 AuditReport 的包装）：.summary / .issues / .relations / .workflow /
@@ -27,7 +24,8 @@ import json
 import os
 from dataclasses import dataclass
 
-from ._report import AuditReport, _CODE_LABEL, _check_key, _check_max_examples, audit
+from ._report import AuditReport, _CODE_LABEL, _audit_from_inputs, _check_key, _check_max_examples
+from ._reader import prepare_input, read_prepared
 from ._tables import Table, normalize_tables
 
 __all__ = ["TableComparison", "MultiTableReport", "audit_baseline", "audit_all_pairs"]
@@ -299,6 +297,31 @@ class MultiTableReport:
         return text
 
 
+def _comparison_reader(key, max_examples):
+    """Pair auditor with a lazy workbook cache scoped to one workflow call.
+
+    Cache only the source preparation, never comparison-specific group IDs,
+    reports, or a process-global workbook cache. Lazy lookup retains fail-fast
+    order. An invalid table is sent to the reader instead of turning its
+    invalid sheet/path into a cache key that could match a valid one.
+    """
+    prepared = {}
+
+    def get(table):
+        path, sheet = table.path, table.sheet
+        if not isinstance(path, (str, os.PathLike)) or type(sheet) not in (str, int):
+            return prepare_input(path, sheet, key)
+        identity = (os.fspath(path), str(path), type(sheet), sheet)
+        if identity not in prepared:
+            prepared[identity] = prepare_input(path, sheet, key)
+        return prepared[identity]
+
+    def compare_pair(left, right):
+        return _audit_from_inputs(read_prepared(get(left), get(right), key), max_examples)
+
+    return compare_pair
+
+
 def audit_baseline(tables, *, reference, key, max_examples=20):
     """基准对比：每个非基准表按输入顺序与基准表比较，返回 MultiTableReport。
 
@@ -308,9 +331,8 @@ def audit_baseline(tables, *, reference, key, max_examples=20):
       key：键列标头名（非空字符串）；
       max_examples：每类示例上限（非负整数；0 表示不列示例）。
 
-    对每个非基准表按输入顺序调用旧 audit(reference_t.path, c_t.path,
-    key=key, left_sheet=reference_t.sheet, right_sheet=c_t.sheet,
-    max_examples=max_examples)；左标签=基准，右标签=候选。
+    对每个非基准表按输入顺序比较；左标签=基准，右标签=候选。
+    同一工作簿路径和工作表在本次调用内仅准备一次，下一次调用重新读取。
 
     异常：
       ValueError：入参非法（表集合、标签、基准、key、max_examples）；
@@ -326,13 +348,12 @@ def audit_baseline(tables, *, reference, key, max_examples=20):
         raise ValueError("reference %r is not among the table labels %s"
                          % (reference, list(normalized)))
     ref_table = normalized[reference]
+    audit_pair = _comparison_reader(key, max_examples)
     comparisons = []
     for label, table in normalized.items():
         if label == reference:
             continue
-        report = audit(ref_table.path, table.path, key=key,
-                       left_sheet=ref_table.sheet, right_sheet=table.sheet,
-                       max_examples=max_examples)
+        report = audit_pair(ref_table, table)
         comparisons.append(TableComparison(reference, label, report))
     return MultiTableReport("baseline", normalized, comparisons,
                             reference=reference, max_examples=max_examples)
@@ -341,8 +362,8 @@ def audit_baseline(tables, *, reference, key, max_examples=20):
 def audit_all_pairs(tables, *, key, max_examples=20):
     """全表两两对比：按映射顺序取所有 i<j 唯一无序对，返回 MultiTableReport。
 
-    左=较早表、右=较晚表，同样调用旧 audit（left_sheet=较早表 sheet、
-    right_sheet=较晚表 sheet）。reference 为 None。
+    左=较早表、右=较晚表。各表只准备一次，各关系的组号与报告独立计算。
+    reference 为 None。
 
     参数与异常同 audit_baseline（无 reference 参数）。
     """
@@ -350,14 +371,13 @@ def audit_all_pairs(tables, *, key, max_examples=20):
     key = _check_key(key)
     _check_max_examples(max_examples)
     labels = list(normalized)
+    audit_pair = _comparison_reader(key, max_examples)
     comparisons = []
     for i, left_label in enumerate(labels):
         left_table = normalized[left_label]
         for right_label in labels[i + 1:]:
             right_table = normalized[right_label]
-            report = audit(left_table.path, right_table.path, key=key,
-                           left_sheet=left_table.sheet, right_sheet=right_table.sheet,
-                           max_examples=max_examples)
+            report = audit_pair(left_table, right_table)
             comparisons.append(TableComparison(left_label, right_label, report))
     return MultiTableReport("all_pairs", normalized, comparisons,
                             max_examples=max_examples)
