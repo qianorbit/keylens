@@ -1,56 +1,74 @@
 # KeyLens
 
-KeyLens audits local Excel workbooks for mismatched and missed join pairs. It compares the row pairs produced by common pandas imports with pairs inferred from Excel display keys, then reports concrete examples and data-quality risks. Workbook contents are processed locally; KeyLens does not upload them.
+**The join returned the right number of rows. Did it match the right products?**
 
-**Current release:** `0.0.1` · **Python:** 3.10+ · **License:** all rights reserved (see [LICENSE](LICENSE)). Public visibility does not grant permission to copy, modify, or redistribute this software.
+KeyLens audits Excel joins for teams that reconcile orders, catalogues and supplier exports in pandas. It compares the pairs of rows pandas would join with the pairs implied by the identifiers shown in the workbooks. When they disagree, it points to the original cells. The workbooks stay on your machine. Use trusted local workbooks; spreadsheet parsing is not a sandbox.
 
-## Install
+[Try the sample](#try-the-sample) · [Audit guide](docs/audit-guide.md) · [Performance](docs/performance.md) · [Release downloads](https://github.com/qianorbit/keylens/releases) · [Commercial licensing](#commercial-licensing)
+
+## Two matches, one wrong product
+
+In the [orders workbook](examples/orders.xlsx), cell A3 stores the number `42` with the number format `00000`. The [product catalogue](examples/products.xlsx) stores the **text** `00042`. They look identical in Excel. Reading both columns with `dtype=str` still yields `"42"` on one side and `"00042"` on the other.
+
+| Source cells (orders ↔ products) | Excel displays | Default pandas import | Import with `dtype=str` |
+| --- | --- | --- | --- |
+| A2 ↔ A2 | `00123` ↔ `123` | Matches different IDs | Matches different IDs |
+| A3 ↔ A3 | `00042` ↔ `00042` | Matches | Misses the pair |
+| A4 ↔ A4 | `77` ↔ `77` | Matches | Matches |
+
+If the displayed SKU is the business key, **two** pairs should match. The string import returns **two** pairs, passes a one-to-one check, and still swaps a valid pair for an invalid one. That is the problem KeyLens was built to make visible. If your SKUs are numeric and padding is purely cosmetic, use that business rule instead.
+
+## Try the sample
+
+The following is for authorized evaluators and licensees; [permission is required](LICENSE). Use Python 3.10+ and a wheel from [release v0.0.1](https://github.com/qianorbit/keylens/releases/tag/v0.0.1). Linux x86-64, Linux ARM64 (both glibc 2.28+) and Windows x64 wheels are published. There is no macOS wheel in that release. Use the GitHub artifacts, not a similarly named package from a registry.
+
+From a directory containing the downloaded wheel, install its exact filename. For example, on Linux x86-64:
 
 ```bash
-python -m pip install keylens==0.0.1
+python -m pip install ./keylens-0.0.1-py3-none-manylinux_2_28_x86_64.whl
 ```
 
-The 0.0.1 release supports Linux x86_64/aarch64 and Windows x86_64. No macOS wheel is included in this release. Direct PyPI installation is pending Trusted Publisher setup and a manual publish dispatch; use the GitHub Release artifacts until then.
-
-Before the first PyPI publication, the owner must register the repository/workflow/environment as a PyPI Trusted Publisher; no upload has been performed.
-
-## Quick start
+Run this from the repository root, or put the two linked workbooks in a local `examples/` directory:
 
 ```python
-import keylens
+from keylens import audit
 
-report = keylens.audit("orders.xlsx", "products.xlsx", key="sku")
-report.show()
-print(report.summary)
-print(report.issues)
+report = audit("examples/orders.xlsx", "examples/products.xlsx", key="sku")
+for issue in report.issues:
+    if issue["code"] in {"FALSE_MATCH", "MISSED_MATCH"}:
+        print(issue["code"], issue["left"]["coordinate"], issue["right"]["coordinate"])
+
+# FALSE_MATCH A2 A2
+# MISSED_MATCH A3 A3
 ```
 
-`audit` reads local `.xlsx` files. It checks pandas-style joins against displayed Excel keys, distinguishing false matches from missed matches. Reports are available through `.show()`, `.summary`, `.issues`, `.to_dict()` and `.to_json()`. The library also provides baseline, all-pairs, and merged-result audit APIs.
+Use `report.summary["modes"]` for per-import counts, `report.issues` for cell evidence, or `report.to_json()` to export a detailed report. Raw values may appear in exports; do not attach them to a public issue.
 
-## Composite keys and join modes
+## Where it fits
 
-Pass a single header name or an **ordered tuple/list of header names** as `key`; for example `key=("region", "sku")`. Component order matters: `("region", "sku")` is a different key from `("sku", "region")`. Each participating workbook must use the same key-column names in that order.
+| Your question | Start with |
+| --- | --- |
+| Did the **same records** match under the spreadsheet and import rules? | KeyLens `audit`, before accepting the join. |
+| Does this key have the expected one-to-many relationship after import? | [pandas `merge(validate=...)`](https://pandas.pydata.org/docs/reference/api/pandas.merge.html). Its cardinality check complements a row-pair audit. |
+| Does the dataset satisfy its schema or an established set of quality rules? | [Pandera schemas](https://pandera.readthedocs.io/en/stable/dataframe_schemas.html) or [Great Expectations](https://docs.greatexpectations.io/docs/reference/learn/data_quality_use_cases/uniqueness/). Keep those checks; they answer a different question. |
+| Does the delivered workbook contain the expected keys, row counts and selected values? | KeyLens `verify_merge`, after the join. |
 
-`verify_merge(..., join=...)` supports `inner`, `left`, `right`, `outer`, `left_anti`, and `right_anti`. When verifying a merge of N source tables, source mapping insertion order is significant: `left` and `left_anti` use the first source as the left side; `right` and `right_anti` use the last source as the right side. `inner` requires the key in every source; `outer` accepts a key present in any source. The anti modes retain keys present only in the selected end source. Cross joins, arbitrary aggregation, and arbitrary filtering are not supported.
+KeyLens does not rewrite workbooks, infer your business rules, or reproduce every Excel display format. A formula, date, unsupported number format or uncertain long identifier should be reviewed, not silently counted as a clean match. See [supported keys, exclusions and multi-file examples](docs/audit-guide.md).
 
-## Platform and build status
+## Built for scale
 
-The comparison kernel is compiled from Blood 0.0.22 and bundled in the wheel. Version 0.0.1 supports Linux x86_64/aarch64 (`manylinux_2_28`) and Windows x86_64. Windows requires clang 16+, `lld-link`, MSVC, and the Windows SDK. No macOS wheel is available for this release.
+The 0.0.2 development build reduces temporary copies between Python and the Blood kernel. In an isolated million-label benchmark, call time fell from **1.30 s to 0.72 s** and median process peak memory from **252 MiB to 104 MiB**, with identical group IDs. Projected join verification also avoids constructing the Cartesian product; it calculated a billion theoretical expected combinations from 3,000 synthetic source rows without materializing those combinations.
 
-Source builds need Blood 0.0.22 and a working native toolchain. `KEYLENS_BLOOD_TARGET` selects a Blood target and `KEYLENS_WHEEL_PLATFORM_TAG` may be set only by a platform-specific CI job that verifies the resulting binary’s actual compatibility.
+These are deliberately scoped measurements, not end-to-end Excel speed claims. [Method, results and reproducible examples](docs/performance.md).
 
-## Privacy, security, and contributions
+## What's in this repository?
 
-Reports can contain original workbook cell values. Treat output as sensitive and do not share it without authorization. Please report security issues privately to the repository owner; avoid including workbook data in public reports.
+The Python API reads workbook cells with openpyxl and imports them with pandas. A native [Blood](https://github.com/anomalyco/blood) kernel compares groups of keys without materializing the full join just to count differences. A wheel includes that kernel; end users do not need the compiler. [Blood runtime and third-party notices](LICENSES/blood-0.0.24/THIRD-PARTY-NOTICES.md) are included separately from the proprietary KeyLens license.
 
-Issues and bug reports are welcome. Contributions, patches, and pull requests are **not licensed for reuse** by this notice; obtain written permission from copyright owner `qianorbit` before submitting material you expect to be copied, modified, or redistributed.
+The published **v0.0.1** wheels were built with Blood **0.0.22**. The **0.0.2 development tree** targets Blood **0.0.24** and adds a command-line audit for CI. A source change does not update a previously published wheel. The [audit guide](docs/audit-guide.md#run-an-audit-from-the-command-line-development-version) separates the development CLI from the released Python API.
 
-## References
+## Commercial licensing
 
-- Blood compiler and releases: <https://github.com/anomalyco/blood>
-- Blood target support: <https://github.com/anomalyco/blood/blob/dev/docs/targets.md>
-- Blood Windows bootstrap: <https://github.com/anomalyco/blood/blob/dev/docs/windows-bootstrap.md>
-- GitHub-hosted runner images: <https://docs.github.com/en/actions/reference/runners/github-hosted-runners>
-- cibuildwheel platform guidance: <https://cibuildwheel.pypa.io/en/stable/platforms/>
-- Python binary extension packaging: <https://packaging.python.org/en/latest/guides/packaging-binary-extensions/>
-- PyPI Trusted Publishers: <https://packaging.python.org/en/latest/guides/publishing-package-distribution-releases-using-github-actions-ci-cd-workflows>
+KeyLens is proprietary. Public source and release artifacts are available for inspection; other uses, including evaluation and commercial deployment, require prior written permission from [qianorbit](https://github.com/qianorbit) under the [license](LICENSE).
+
+[Request evaluation or commercial terms](https://github.com/qianorbit/keylens/issues/new?title=KeyLens%20licensing%20inquiry). Mention your platform and whether you need internal use or redistribution; **do not post workbooks, account details or contract terms**. For a bug report, use synthetic IDs and a minimal example.

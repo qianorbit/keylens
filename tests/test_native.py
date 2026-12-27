@@ -82,6 +82,35 @@ def test_labels_blanks_unique():
     assert len(set(ids)) == 5
 
 
+def test_labels_packed_utf8_spans_and_empty_bytes():
+    # Offsets are UTF-8 byte counts, not code-point counts; embedded NULs
+    # must not terminate the Blood slice. Empty text is not a missing key.
+    rows = [
+        cell("text", "é\x00键信"), cell("text", ""), cell("unknown"),
+        cell("text", "é"), cell("blank"), cell("text", "é\x00键信"),
+        cell("number", "7", 3), cell("text", "007"), cell("text", ""),
+    ]
+    assert _native.labels(rows) == [1, 2, 0, 3, 4, 1, 5, 5, 2]
+
+
+def test_native_u64_input_buffer_is_a_snapshot():
+    # The ctypes call can release the GIL. The source must not alias the
+    # view that Blood reads, even after removing caller-owned items.
+    values = [0, 1, _native.MAX_ID]
+    packed = _native._pack_u64(values)
+    values[:] = [99]
+    assert packed[:] == [0, 1, _native.MAX_ID]
+
+
+def test_labels_checks_every_native_output(monkeypatch):
+    def wrong_result(_name, _meta, _meta_len, _data, _data_len, out, _size):
+        out[:] = [1, _native.MAX_ID + 1, 2]
+
+    monkeypatch.setattr(_native, "_call_checked", wrong_result)
+    with pytest.raises(_native.NativeError, match=r"beyond 2\^32-1 at cell 1"):
+        _native.labels([cell("blank")] * 3)
+
+
 def test_labels_invariants_random():
     rng = random.Random(7)
     kinds = ["blank", "text", "number", "unknown"]

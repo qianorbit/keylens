@@ -1,76 +1,77 @@
+"""Install the checksum-pinned official Blood compiler for the current CI host."""
+
 from __future__ import annotations
 
 import hashlib
 import os
+from pathlib import Path
 import platform
+import re
 import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
-from pathlib import Path
 
-VERSION = "0.0.22"
+VERSION = "0.0.24"
 BASE = f"https://github.com/anomalyco/blood/releases/download/v{VERSION}"
+# https://github.com/anomalyco/blood/releases/tag/v0.0.24
 ASSETS = {
-    "blood-0.0.22-linux-x86_64.tar.gz": "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b",
-    "blood-0.0.22-linux-arm64.tar.gz": "2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468",
-    "blood-0.0.22-macos-arm64.tar.gz": "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4",
-    "blood-0.0.22-windows-x86_64.zip": "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff",
+    ("linux", "x86_64"): ("linux-x86_64.tar.gz", "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"),
+    ("linux", "arm64"): ("linux-arm64.tar.gz", "668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9"),
+    ("darwin", "arm64"): ("macos-arm64.tar.gz", "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7"),
+    ("win32", "x86_64"): ("windows-x86_64.zip", "4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2"),
 }
+
 
 def main() -> None:
     machine = platform.machine().lower()
-    if sys.platform == "win32":
-        asset = "blood-0.0.22-windows-x86_64.zip"
-    elif sys.platform == "darwin":
-        if machine not in {"arm64", "aarch64"}:
-            raise SystemExit("Blood compiler release has no Intel macOS host binary; cross-build on Apple Silicon")
-        asset = "blood-0.0.22-macos-arm64.tar.gz"
-    elif sys.platform.startswith("linux"):
-        asset = "blood-0.0.22-linux-arm64.tar.gz" if machine in {"arm64", "aarch64"} else "blood-0.0.22-linux-x86_64.tar.gz"
-    else:
-        raise SystemExit(f"unsupported Blood bootstrap host: {sys.platform}/{machine}")
-
-    root = Path(os.environ.get("RUNNER_TEMP", Path.cwd())) / "keylens-blood"
-    root.mkdir(parents=True, exist_ok=True)
+    arch = {"aarch64": "arm64", "amd64": "x86_64"}.get(machine, machine)
+    selection = ASSETS.get((sys.platform, arch))
+    if selection is None:
+        raise SystemExit(f"No Blood {VERSION} host binary for {sys.platform}/{machine}")
+    suffix, expected = selection
+    asset = f"blood-{VERSION}-{suffix}"
+    root = Path(tempfile.mkdtemp(prefix="keylens-blood-", dir=os.environ.get("RUNNER_TEMP")))
     archive = root / asset
-    urllib.request.urlretrieve(f"{BASE}/{asset}", archive)
-    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if actual != ASSETS[asset]:
-        raise SystemExit(f"SHA-256 mismatch for {asset}: {actual}")
+    with urllib.request.urlopen(f"{BASE}/{asset}", timeout=90) as src, archive.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+    digest = hashlib.sha256()
+    with archive.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        raise SystemExit(f"SHA-256 mismatch for {asset}: {digest.hexdigest()}")
     unpack = root / "unpacked"
-    unpack.mkdir(exist_ok=True)
-    if asset.endswith(".zip"):
+    unpack.mkdir()
+    if suffix.endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
             for item in zf.infolist():
-                dest = (unpack / item.filename).resolve()
-                if unpack.resolve() not in dest.parents and dest != unpack.resolve():
-                    raise SystemExit("unsafe archive path")
+                if not (unpack / item.filename).resolve().is_relative_to(unpack.resolve()):
+                    raise SystemExit("Unsafe archive path")
             zf.extractall(unpack)
     else:
         with tarfile.open(archive, "r:gz") as tf:
-            for item in tf.getmembers():
-                dest = (unpack / item.name).resolve()
-                if unpack.resolve() not in dest.parents and dest != unpack.resolve():
-                    raise SystemExit("unsafe archive path")
             tf.extractall(unpack, filter="data")
-    candidates = [p for p in unpack.rglob("blood" + (".exe" if sys.platform == "win32" else "")) if p.is_file()]
-    if not candidates:
-        raise SystemExit("official archive had no blood executable")
+    name = "blood.exe" if sys.platform == "win32" else "blood"
+    candidates = [p for p in unpack.rglob(name) if p.is_file()]
+    if len(candidates) != 1:
+        raise SystemExit(f"Expected exactly one {name}, found {len(candidates)}")
     binary = candidates[0]
     if sys.platform != "win32":
         binary.chmod(binary.stat().st_mode | 0o111)
-    subprocess_path = str(binary)
-    import subprocess
-    version = subprocess.check_output([subprocess_path, "--version"], text=True).strip()
-    if VERSION not in version:
-        raise SystemExit(f"expected Blood {VERSION}, got {version}")
-    github_path = os.environ.get("GITHUB_PATH")
-    if github_path:
+    version = subprocess.check_output(
+        [str(binary), "--version"], text=True, env=dict(os.environ, BLOOD_TOOLCHAIN="local")
+    ).strip()
+    if not re.match(rf"^blood {re.escape(VERSION)}(?:\s|$)", version):
+        raise SystemExit(f"Expected Blood {VERSION}, got {version}")
+    if github_path := os.environ.get("GITHUB_PATH"):
         with open(github_path, "a", encoding="utf-8") as stream:
-            stream.write(str(binary.parent) + os.linesep)
-    print(f"Verified Blood {version} SHA-256={actual}")
+            stream.write(str(binary.parent) + "\n")
+    print(f"Verified {version} from {asset} (SHA-256 {expected}); binary: {binary}")
+
 
 if __name__ == "__main__":
     main()

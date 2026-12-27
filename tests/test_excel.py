@@ -262,3 +262,49 @@ def test_report_api_shape(tmp_path):
                     assert field in issue[side]
     assert isinstance(report.to_dict(), dict)
     assert isinstance(report.to_json(), str)
+
+
+@pytest.mark.parametrize("fmt,hidden", [
+    (";;;", True), ('0;0;0;"ID-"@', True), ('"ID-"@', True),
+    ('0;0;0;@', False), ('"unit;price"0', False), ('00000', False),
+    (r'0\;0\;0', False),
+])
+def test_text_format_is_not_assumed_to_show_the_stored_id(tmp_path, fmt, hidden):
+    a = make_book(tmp_path / "a.xlsx", [("abc", "a", fmt)])
+    b = make_book(tmp_path / "b.xlsx", [("abc", "b", None)])
+    report = keylens.audit(a, b, key="sku")
+    assert report.summary["expected_pairs"] == (0 if hidden else 1)
+    assert report.summary["excluded_rows"] == int(hidden)
+    assert ("UNSUPPORTED_FORMAT" in issue_codes(report)) == hidden
+
+
+def test_one_formatted_corner_does_not_expand_sparse_sheet(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    from openpyxl.worksheet.worksheet import Worksheet
+
+    a = make_book(tmp_path / "sparse.xlsx", [("A", "a", None)])
+    b = make_book(tmp_path / "b.xlsx", [("A", "b", None)])
+    wb = load_workbook(a)
+    wb.active["XFD1048576"].number_format = "0000"
+    wb.save(a)
+    wb.close()
+    original = Worksheet.iter_rows
+
+    def refuse_huge_rectangle(self, *args, **kwargs):
+        if self.max_row > 100_000 and not kwargs.get("max_row"):
+            pytest.fail("attempt to materialize a sparse formatted rectangle")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Worksheet, "iter_rows", refuse_huge_rectangle)
+    report = keylens.audit(a, b, key="sku")
+    assert report.summary["expected_pairs"] == report.summary["modes"]["default"]["matches"] == 1
+    checked = keylens.verify_merge({"input": a}, b, key="sku")
+    assert checked.summary["status"] == "pass"
+
+
+def test_numeric_excel_header_preserves_actual_dataframe_key_column(tmp_path):
+    a = make_book(tmp_path / "left.xlsx", [("x", "one", None)], headers=(101, "v"))
+    b = make_book(tmp_path / "right.xlsx", [("x", "two", None)], headers=(101, "v"))
+    report = keylens.audit(a, b, key="101")
+    assert not report.summary["errors"]
+    assert {report.summary["modes"][m]["matches"] for m in ("default", "str")} == {1}

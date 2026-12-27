@@ -100,3 +100,48 @@ def test_blank_component_is_not_expected_and_unknown_component_is_risk(tmp_path)
     assert report.summary["excluded_source_rows"] >= 1
     assert report.summary["key_extra_rows"] == 1
     assert report.summary["risk_counts"]["EXCEL_ERROR"] >= 1
+
+
+@pytest.mark.parametrize("join", ["inner", "left", "right", "outer", "left_anti", "right_anti"])
+def test_projected_duplicates_and_absent_sides_match_explicit_oracle(tmp_path, join):
+    from collections import Counter
+    from itertools import product
+
+    # Repeated source projections plus a null-filled outer side; compare to an
+    # independently materialized tiny multiset, not the factorized implementation.
+    rows = [
+        [("shared", "a"), ("shared", "a"), ("left", "l")],
+        [("shared", "b"), ("shared", "B"), ("middle", "m")],
+        [("shared", "c"), ("right", "r"), ("left", "L")],
+    ]
+    tables = {str(i): book(tmp_path / f"{i}.xlsx", data, ("id", "v"))
+              for i, data in enumerate(rows)}
+    expected = []
+    for key in sorted({k for table in rows for k, _ in table}):
+        values = [[v for k, v in table if k == key] for table in rows]
+        a, b, c = map(bool, values)
+        includes = {"inner": a and b and c, "left": a, "right": c,
+                    "outer": a or b or c, "left_anti": a and not b and not c,
+                    "right_anti": c and not a and not b}[join]
+        if includes:
+            expected.extend((key, x, y, z) for x, y, z in
+                            product(*(side or [None] for side in values)))
+    actual = expected[1:] + [("unexpected", None, "extra", None)]
+    if actual and expected:
+        actual.append((expected[0][0], "wrong", "wrong", "wrong"))
+    result = book(tmp_path / "output.xlsx", actual, ("id", "x", "y", "z"))
+    cols = {out: (str(i), "v") for i, out in enumerate(("x", "y", "z"))}
+    report = keylens.verify_merge(tables, result, key="id", columns=cols, join=join)
+    exp, act = Counter(expected), Counter(actual)
+    missing, extra = exp - act, act - exp
+    missing_keys = Counter()
+    extra_keys = Counter()
+    for (k, *_), n in missing.items():
+        missing_keys[k] += n
+    for (k, *_), n in extra.items():
+        extra_keys[k] += n
+    assert report.summary["expected_rows"] == len(expected)
+    assert report.summary["matched_rows"] == sum((exp & act).values())
+    assert report.summary["missing_rows"] == sum(missing.values())
+    assert report.summary["extra_rows"] == sum(extra.values())
+    assert report.summary["value_changes"] == sum((missing_keys & extra_keys).values())

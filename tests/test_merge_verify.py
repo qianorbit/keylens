@@ -421,3 +421,32 @@ def test_max_examples_zero_and_serialization(tmp_path, capsys):
     assert source.read_bytes() == source_before  # 输入字节不变
     assert result.read_bytes() == result_before
 
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+def test_factored_projection_counts_and_bounded_evidence(tmp_path, limit):
+    # 10,648 distinct projected signatures, only two actual rows. Count the
+    # virtual product arithmetically; at most 'limit' examples per issue type.
+    tables = {}
+    for label in ("x", "y", "z"):
+        tables[label] = make_book(tmp_path / f"{label}.xlsx", [
+            [("A", None), (f"{label}{i:02d}", None)] for i in range(22)
+        ] + [[("A", None), (f"{label}00", None)]])
+    actual = make_book(tmp_path / "result.xlsx", [
+        [("A", None), ("x00", None), ("y00", None), ("z00", None)],
+        [("A", None), ("wrong", None), ("y00", None), ("z00", None)],
+    ], header=("sku", "x", "y", "z"))
+    report = keylens.verify_merge(tables, actual, key="sku", max_examples=limit,
+                                  columns={k: (k, "name") for k in tables})
+    s = report.summary
+    assert (s["expected_rows"], s["matched_rows"], s["missing_rows"],
+            s["extra_rows"], s["value_changes"]) == (23**3, 1, 23**3-1, 1, 1)
+    if not limit:
+        assert not report.issues
+    else:
+        changes = [i for i in report.issues if i["code"] == "MERGE_VALUE_MISMATCH"]
+        missing = [i for i in report.issues if i["code"] == "MERGE_MISSING_ROW"]
+        assert len(changes) == 1 and len(missing) == limit
+        assert changes[0]["count"] == 1
+        assert sum(i["count"] for i in missing) > 1
+        assert changes[0]["sources"]["x"]["row"] == 2

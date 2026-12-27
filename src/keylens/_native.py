@@ -1,6 +1,6 @@
 """keylens._native - ctypes bindings for the Blood-compiled _libkeylens.so.
 
-Fixed native protocol (Blood 0.0.22):
+Fixed native protocol (Blood 0.0.24):
 
 * keylens_abi_version() -> u32 returns 1.
 * keylens_labels_v1(meta:[u64], data:[u8], mut out:[u64]) -> i32:
@@ -59,9 +59,9 @@ _i32 = ctypes.c_int32
 
 
 def _pack_u64(values):
-    """Copy validated ints into a u64 array without huge *args unpacking."""
+    """Snapshot validated ints once. ctypes retains the private array through the call."""
     buf = array.array("Q", values)
-    return (_u64 * len(buf)).from_buffer_copy(buf)
+    return (_u64 * len(buf)).from_buffer(buf)
 
 
 class NativeError(RuntimeError):
@@ -162,16 +162,17 @@ def labels(cells):
     _load()
     if not isinstance(cells, (list, tuple)):
         raise ValueError("cells must be a list of key-cell dicts, got %s" % type(cells).__name__)
-    meta = []
-    chunks = []
-    offset = 0
+    # Keep packed metadata and one contiguous byte payload, not four Python
+    # list entries and a separately retained bytes object per workbook row.
+    meta = array.array("Q")
+    data = bytearray()
     for idx, cell in enumerate(cells):
         if not isinstance(cell, dict):
             raise ValueError("cell %d must be a dict, got %s" % (idx, type(cell).__name__))
-        for field in ("kind", "digits", "width"):
-            if field not in cell:
-                raise ValueError("cell %d is missing %r" % (idx, field))
-        kind, digits, width = cell["kind"], cell["digits"], cell["width"]
+        try:
+            kind, digits, width = cell["kind"], cell["digits"], cell["width"]
+        except KeyError as exc:
+            raise ValueError("cell %d is missing %r" % (idx, exc.args[0])) from exc
         if kind not in _KIND_CODES:
             raise ValueError("cell %d has unknown kind %r" % (idx, kind))
         if not isinstance(digits, str):
@@ -190,20 +191,19 @@ def labels(cells):
                 raise ValueError(
                     "cell %d kind %r must keep digits empty and width 0" % (idx, kind))
         raw = digits.encode("utf-8")
-        meta.extend((_KIND_CODES[kind], offset, len(raw), width))
-        chunks.append(raw)
-        offset += len(raw)
+        meta.extend((_KIND_CODES[kind], len(data), len(raw), width))
+        data.extend(raw)
     n = len(cells)
-    meta_arr = _pack_u64(meta)
-    data_bytes = b"".join(chunks)
-    data_arr = (_u8 * len(data_bytes)).from_buffer_copy(data_bytes)
+    # Both buffers are private, complete, and pinned by their ctypes views.
+    meta_arr = (_u64 * len(meta)).from_buffer(meta)
+    data_arr = (_u8 * len(data)).from_buffer(data)
     out = (_u64 * n)()
-    _call_checked("keylens_labels_v1", meta_arr, len(meta), data_arr, len(data_bytes), out, n)
-    result = list(out)
-    for idx, value in enumerate(result):
-        if value > MAX_ID:
-            raise NativeError(
-                "keylens_labels_v1 produced id %d beyond 2^32-1 at cell %d" % (value, idx))
+    _call_checked("keylens_labels_v1", meta_arr, len(meta), data_arr, len(data), out, n)
+    result = out[:]
+    if max(result, default=0) > MAX_ID:
+        idx = next(i for i, v in enumerate(result) if v > MAX_ID)
+        raise NativeError(
+            "keylens_labels_v1 produced id %d beyond 2^32-1 at cell %d" % (result[idx], idx))
     return result
 
 
@@ -329,28 +329,36 @@ def merge_counts(ids, table_ids, n_sources, join="inner"):
         if value < 0 or value > n_sources:
             raise ValueError("table_ids[%d] must be within 0..n_sources (%d), got %d"
                              % (idx, n_sources, value))
-    n = len(ids)
-    m = max(ids) if n else 0
-    size = 4 + 2 * (m + 1)
-    out = (_u64 * size)()
     join_codes = {"inner": 0, "left": 1, "right": 2, "outer": 3,
                   "left_anti": 4, "right_anti": 5}
     if join not in join_codes:
         raise ValueError("unsupported join %r" % (join,))
+    n = len(ids)
+    m = max(ids, default=0)
+    size = 4 + 2 * (m + 1)
+    out = (_u64 * size)()
     if join == "inner":
         _call_checked("keylens_merge_counts_v1", _pack_u64(ids), n, _pack_u64(table_ids), n,
                       n_sources, out, size)
     else:
         _call_checked("keylens_merge_counts_v2", _pack_u64(ids), n, _pack_u64(table_ids), n,
                       n_sources, join_codes[join], out, size)
-    groups = [(out[4 + 2 * g], out[5 + 2 * g]) for g in range(m + 1)]
-    if not groups or groups[0] != (0, 0):
+    if out[4] or out[5]:
         raise NativeError("merge_counts must return groups starting with (0, 0), got %r"
-                          % (groups[:1],))
-    sum_expected = sum(expected for expected, _ in groups)
-    sum_actual = sum(actual for _, actual in groups)
-    sum_missing = sum(max(expected - actual, 0) for expected, actual in groups)
-    sum_extra = sum(max(actual - expected, 0) for expected, actual in groups)
+                          % ([(out[4], out[5])],))
+    groups = [(0, 0)]
+    sum_expected = sum_actual = sum_missing = sum_extra = 0
+    # Validate the native totals with Python's unbounded integers in the same
+    # pass that materializes the public result, rather than four extra scans.
+    for k in range(6, size, 2):
+        expected, actual = out[k], out[k + 1]
+        groups.append((expected, actual))
+        sum_expected += expected
+        sum_actual += actual
+        if expected > actual:
+            sum_missing += expected - actual
+        else:
+            sum_extra += actual - expected
     headers = (out[0], out[1], out[2], out[3])
     expected_headers = (sum_expected, sum_actual, sum_missing, sum_extra)
     if headers != expected_headers:

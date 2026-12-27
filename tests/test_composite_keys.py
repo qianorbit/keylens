@@ -54,3 +54,23 @@ def test_single_string_key_behavior_is_preserved(tmp_path):
     assert report.summary["expected_pairs"] == 1
     assert report.summary["false_matches"] == 0
     assert report.summary["missed_matches"] == 0
+
+
+def test_partial_null_groups_match_like_pandas_but_never_across_other_components(tmp_path):
+    # "NA" is a pandas null in both modes; it is a valid literal Excel text key.
+    a = book(tmp_path / "left.xlsx", [(None, "north", "a"), ("NA", "north", "b"),
+                                      (None, "south", "c"), ("other", "east", "d")])
+    b = book(tmp_path / "right.xlsx", [(None, "north", "a"), (None, "south", "b"),
+                                       (None, "south", "c"), ("other", "east", "d")])
+    report = keylens.audit(a, b, key=("k1", "k2"))
+    for mode in ("default", "str"):
+        assert report.summary["modes"][mode]["matches"] == 5
+        assert report.summary["modes"][mode]["null_matches"] == 4
+    nulls = [i for i in report.issues if i["code"] == "NULL_MATCH"]
+    assert len(nulls) == 2
+    for issue in nulls:
+        mode, = issue["modes"]
+        assert issue["left"]["imported"][mode] == issue["right"]["imported"][mode]
+        assert issue["left"]["imported"][mode][0] is None
+    example = next(i for i in report.issues if i["code"] == "FALSE_MATCH")
+    assert example["left"]["imported"]["default"] in ([None, "north"], [None, "south"])

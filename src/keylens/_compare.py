@@ -48,13 +48,16 @@ def _joint_ids(a, b):
     return out
 
 
-def _null_matches(ids, counts):
-    """Row pairs whose cross-table id is 1 (the null group), from the per-row counts."""
-    for idx, value in enumerate(ids):
-        if value == 1:
-            left_count, right_count = counts[idx]
-            return left_count * right_count
-    return 0
+def _null_matches(ids, counts, cells, mode):
+    """Count matched pairs for each distinct key containing a pandas null."""
+    seen = set()
+    total = 0
+    for i, gid in enumerate(ids):
+        if gid not in seen and (gid == 1 or mode in cells[i].get("_null_modes", ())):
+            seen.add(gid)
+            left, right = counts[i]
+            total += left * right
+    return total
 
 
 def compare(cells, nleft, modes, max_examples):
@@ -147,7 +150,7 @@ def compare(cells, nleft, modes, max_examples):
             "matches": st["matches"],
             "false_matches": false_diff[name][0],
             "missed_matches": missed_diff[name][0],
-            "null_matches": _null_matches(positive[name], st["counts"]),
+            "null_matches": _null_matches(positive[name], st["counts"], cells, name),
             "extra_rows": st["extra_rows"],
             "duplicate_left": st["duplicate_left"],
             "duplicate_right": st["duplicate_right"],

@@ -179,3 +179,16 @@ def test_merge_invalid_inputs():
         _native.merge_counts([1], [0], True)  # bool n_sources
     with pytest.raises(ValueError):
         _native.merge_counts([1], [0], _native.MAX_ID + 1)  # n_sources bound
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4, 5])
+def test_merge_count_result_still_validates_each_header_and_group_zero(monkeypatch, index):
+    def wrong_result(_name, *args):
+        out = args[-2]
+        # One source row and one result row; all totals below are normally valid.
+        out[:] = [1, 1, 0, 0, 0, 0, 1, 1]
+        out[index] += 1
+
+    monkeypatch.setattr(_native, "_call_checked", wrong_result)
+    with pytest.raises(_native.NativeError):
+        _native.merge_counts([1, 1], [0, 1], 1)

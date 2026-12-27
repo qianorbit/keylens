@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """keylens._merge — 最终合并结果验收：verify_merge / MergeReport。
 
-把原始多源表在显示键上的 inner join 行组合与最终结果工作簿对照：
+把原始多源表在显示键上的指定 join 结果与最终结果工作簿对照：
 
 * 每个源与结果都按 openpyxl 读取非全空数据行，保留原始行号、坐标、值、
   类型与格式证据；键单元格由 _reader._classify 判定 kind/risk。
@@ -25,14 +25,15 @@ import os
 from collections import Counter
 from collections.abc import Mapping
 from decimal import Decimal
+from itertools import product
 
 from openpyxl import load_workbook
 
 from . import _native
 from ._reader import (
     _check_input_path,
-    _classify,
-    _is_blank,
+    _key_row,
+    _sheet_layout,
     _json_safe,
     _resolve_sheet,
 )
@@ -164,7 +165,7 @@ def _read_table(table, key_name, projected):
                          % (fname, type(exc).__name__, exc)) from exc
     try:
         ws = _resolve_sheet(wb, table.sheet, fname)
-        header = [c.value for c in ws[1]] if ws.max_row >= 1 else []
+        header, kept_rows, anchors = _sheet_layout(ws)
         key_names = key_name if isinstance(key_name, (tuple, list)) else (key_name,)
         key_cols = [_find_header_column(header, name, fname, ws.title)
                     for name in key_names]
@@ -175,64 +176,10 @@ def _read_table(table, key_name, projected):
             projected_cols[out_name] = _find_projection_column(
                 header, tuple(candidates), out_name, fname, ws.title)
 
-        last_nonempty = 0
-        empty_rows = set()
-        for row in ws.iter_rows():
-            r = row[0].row
-            if any(not _is_blank(c.value) for c in row):
-                if r > last_nonempty:
-                    last_nonempty = r
-            else:
-                empty_rows.add(r)
-        kept_rows = [r for r in range(2, last_nonempty + 1) if r not in empty_rows]
-        merged_ranges = list(ws.merged_cells.ranges)
         rows = []
         for r in kept_rows:
-            parts = []
-            for name, key_col in zip(key_names, key_cols):
-                cell = ws.cell(row=r, column=key_col)
-                coord = cell.coordinate
-                in_merged = any(coord in rng for rng in merged_ranges)
-                pkind, pdigits, pwidth, prisk = _classify(
-                    cell.value, cell.data_type, cell.number_format, in_merged)
-                parts.append({
-                    "column": name, "coordinate": coord,
-                    "value": _json_safe(cell.value), "kind": pkind,
-                    "digits": pdigits, "width": pwidth, "risk": prisk,
-                    "data_type": cell.data_type, "number_format": cell.number_format,
-                })
-            cell = ws.cell(row=r, column=key_cols[0])
-            coord = parts[0]["coordinate"] if len(parts) == 1 else "+".join(p["coordinate"] for p in parts)
-            if len(parts) == 1:
-                kind, digits, width, risk, value = (parts[0]["kind"], parts[0]["digits"],
-                    parts[0]["width"], parts[0]["risk"], parts[0]["value"])
-            else:
-                kinds = [p["kind"] for p in parts]
-                kind = "unknown" if "unknown" in kinds else ("blank" if "blank" in kinds else "text")
-                risk = next((p["risk"] for p in parts if p["risk"]), None)
-                shown = [p["digits"].zfill(p["width"]) if p["kind"] == "number" and p["width"] else p["digits"] if p["kind"] in ("number", "text") else None for p in parts]
-                value = json.dumps(shown, ensure_ascii=False, separators=(",", ":"))
-                digits, width = (value, 0) if kind == "text" else ("", 0)
-            display = _display_of({
-                "kind": kind, "digits": digits, "width": width, "value": value,
-            })
-            record = {
-                "row": r,
-                "file": fname,
-                "sheet": ws.title,
-                "coordinate": coord,
-                "value": value,
-                "data_type": cell.data_type,
-                "number_format": cell.number_format,
-                "kind": kind,
-                "digits": digits,
-                "width": width,
-                "risk": risk,
-                "components": parts,
-                "display": display,
-                "values": {},
-                "proj_raw": {},
-            }
+            record = _key_row(ws, r, key_cols, header, anchors, fname)
+            record.update(row=r, display=_display_of(record), values={}, proj_raw={})
             for out_name, col_idx in projected_cols.items():
                 pcell = ws.cell(row=r, column=col_idx)
                 record["proj_raw"][out_name] = pcell.value
@@ -322,64 +269,72 @@ def _canonical(value):
 
 # ---------------------------------------------------------------- 期望/实际计数
 
-def _expected_group(gid, labels, per_source, positions, n_out, source_group_rows, join="inner"):
-    """返回 (expected_counter, raw_by_sig, sources_by_sig) 供一个显示键组使用。
+class _ProjectionProduct:
+    """Factor a key's expected signatures by source; never materialize their product.
 
-    每个源先按所属输出列计算规范化投影签名及其频次；完整签名是各源签名
-    的外积（没有输出列的源贡献空 tuple × 该显示键在源中的频次）。
+    Source projections own disjoint output positions. Therefore the multiplicity
+    of one output tuple is the product of the multiplicities of its projections.
+    A missing side of an outer join supplies one all-null projection. The Blood
+    kernel determines whether the key participates and supplies its row count.
     """
-    present = {label: bool(source_group_rows[label].get(gid, [])) for label in labels}
-    participates = {
-        "inner": all(present.values()),
-        "left": present[labels[0]],
-        "right": present[labels[-1]],
-        "outer": any(present.values()),
-        "left_anti": present[labels[0]] and not any(present[x] for x in labels[1:]),
-        "right_anti": present[labels[-1]] and not any(present[x] for x in labels[:-1]),
-    }[join]
-    if not participates:
-        return Counter(), {}, {}
-    states = [([_canonical(None)] * n_out, {}, {}, 1)]
-    for label in labels:
-        rows = source_group_rows[label].get(gid, [])
-        if not rows:
-            continue
-        out_names = [out for out, _col in per_source[label]]
-        partials = Counter()
-        partial_raw = {}
-        partial_rep = {}
-        for row in rows:
-            sig = tuple(_canonical(row["proj_raw"][out]) for out in out_names)
-            partials[sig] += 1
-            if sig not in partial_rep:
-                partial_rep[sig] = row
-                partial_raw[sig] = {out: row["values"][out] for out in out_names}
-        pos = positions[label]
-        new_states = []
-        for tokens, raw, reps, count in states:
-            for sig, pcount in partials.items():
-                toks = list(tokens)
-                for index, token in zip(pos, sig):
-                    toks[index] = token
-                new_raw = dict(raw)
-                new_raw.update(partial_raw[sig])
-                new_reps = dict(reps)
-                new_reps[label] = partial_rep[sig]
-                new_states.append((toks, new_raw, new_reps, count * pcount))
-        states = new_states
-        if not states:
-            break
-    counter = Counter()
-    raw_by_sig = {}
-    sources_by_sig = {}
-    for tokens, raw, reps, count in states:
-        sig = tuple(tokens)
-        counter[sig] += count
-        if sig not in raw_by_sig:
-            raw_by_sig[sig] = {out: raw.get(out) for label in labels
-                               for out, _source_col in per_source[label]}
-            sources_by_sig[sig] = reps
-    return counter, raw_by_sig, sources_by_sig
+
+    def __init__(self, gid, labels, per_source, positions, source_group_rows, n_out):
+        self.axes = []
+        self.n_out = n_out
+        for label in labels:
+            names = [out for out, _ in per_source[label]]
+            freqs = Counter()
+            reps = {}
+            for row in source_group_rows[label].get(gid, ()):
+                part = tuple(_canonical(row["proj_raw"][out]) for out in names)
+                freqs[part] += 1
+                reps.setdefault(part, row)
+            if not freqs:
+                freqs[(_canonical(None),) * len(names)] = 1
+            self.axes.append((label, positions[label], names, freqs, reps))
+
+    def count(self, sig):
+        count = 1
+        for _, pos, _, freqs, _ in self.axes:
+            count *= freqs.get(tuple(sig[i] for i in pos), 0)
+            if not count:
+                break
+        return count
+
+    def deficits(self, actual):
+        # Called only for evidence. Stop once the bounded examples are full.
+        # Each skipped fully matched signature accounts for an actual XLSX row.
+        for parts in product(*(sorted(freqs) for _, _, _, freqs, _ in self.axes)):
+            tokens = [None] * self.n_out
+            count = 1
+            for (_, pos, _, freqs, _), part in zip(self.axes, parts):
+                for i, value in zip(pos, part):
+                    tokens[i] = value
+                count *= freqs[part]
+            sig = tuple(tokens)
+            count -= actual.get(sig, 0)
+            if count > 0:
+                yield sig, count
+
+    def evidence(self, sig):
+        sources, raw = {}, {}
+        for label, pos, names, _, reps in self.axes:
+            row = reps.get(tuple(sig[i] for i in pos))
+            if row is not None:
+                sources[label] = _evidence(row)
+            for name in names:
+                raw[name] = None if row is None else row["values"][name]
+        return sources, raw
+
+
+def _after_offset(items, offset):
+    """Skip a number of rows in a stream of (signature, multiplicity) pairs."""
+    for sig, count in items:
+        if offset >= count:
+            offset -= count
+        else:
+            yield sig, count - offset
+            offset = 0
 
 
 def _actual_group(gid, output_cols, result_group_rows):
@@ -535,15 +490,15 @@ class MergeReport:
 
 def verify_merge(sources, result, *, key, result_key=None, columns=None,
                  join="inner", max_examples=20):
-    """验收最终合并结果是否忠实反映原始多源表的 inner join。
+    """验收最终工作簿是否按显示键、指定连接方式及可选投影列反映原始多源表。
 
     参数：
       sources：Mapping[str, TableLike]，至少 1 张源表，标签保留插入顺序；
       result：结果工作簿（Table 或路径）；
-      key：各源共用的键列标头名（非空字符串）；
+      key：各源共用的键列名，或按顺序给出的复合键列名；
       result_key：结果工作簿键列名；None 表示与 key 同名；
       columns：None 或 {输出列: (源标签, 源列)}；
-      join：目前仅支持 "inner"；
+      join：inner、left、right、outer、left_anti 或 right_anti；
       max_examples：每类示例上限（非负整数；0 表示不列示例）。
 
     异常：入参非法或工作簿读取失败抛 ValueError；文件不存在抛
@@ -704,68 +659,69 @@ def verify_merge(sources, result, *, key, result_key=None, columns=None,
             if expected_n == 0 and actual_n == 0:
                 continue
             display = group_display.get(g)
-            exp_counter, exp_raw, exp_sources = _expected_group(
-                g, labels, per_source, positions, n_out, source_group_rows, join)
-            act_counter, act_raw, act_rep = _actual_group(
-                g, output_cols, result_group_rows)
-            missing_counter = exp_counter - act_counter
-            extra_counter = act_counter - exp_counter
-            missing_items = sorted(
-                ((sig, n) for sig, n in missing_counter.items() if n > 0),
-                key=lambda item: item[0])
-            extra_items = sorted(
-                ((sig, n) for sig, n in extra_counter.items() if n > 0),
-                key=lambda item: item[0])
-            missing_total = sum(n for _sig, n in missing_items)
-            extra_total = sum(n for _sig, n in extra_items)
+            model = (_ProjectionProduct(g, labels, per_source, positions, source_group_rows, n_out)
+                     if expected_n else None)
+            actual, actual_values, actual_reps = _actual_group(g, output_cols, result_group_rows)
+            matched = 0
+            excess = {}
+            for sig, count in actual.items():
+                common = min(count, model.count(sig)) if model is not None else 0
+                matched += common
+                if count > common:
+                    excess[sig] = count - common
+            missing_total = expected_n - matched
+            extra_total = actual_n - matched
+            changes = min(missing_total, extra_total)
             missing_rows += missing_total
             extra_rows += extra_total
-            paired_total = min(missing_total, extra_total)
-            value_changes += paired_total
-            mi = [[sig, n] for sig, n in missing_items]
-            xi = [[sig, n] for sig, n in extra_items]
-            i = j = 0
-            while i < len(mi) and j < len(xi):
-                if mi[i][1] == 0:
-                    i += 1
-                    continue
-                if xi[j][1] == 0:
-                    j += 1
-                    continue
-                msig = mi[i][0]
-                xsig = xi[j][0]
-                take = min(mi[i][1], xi[j][1])
-                mi[i][1] -= take
-                xi[j][1] -= take
-                _emit(issues, emitted, "MERGE_VALUE_MISMATCH", _make_issue(
-                    "MERGE_VALUE_MISMATCH",
-                    "该显示键下投影值与源不一致，配对 %d 行" % take,
-                    display, take,
-                    _sources_from_rows(exp_sources.get(msig, {})),
-                    _evidence(act_rep[xsig]) if xsig in act_rep else None,
-                    exp_raw.get(msig, {}), act_raw.get(xsig, {})),
-                    max_examples)
-                if mi[i][1] == 0:
-                    i += 1
-                if xi[j][1] == 0:
-                    j += 1
-            for sig, n in mi:
-                if n <= 0:
-                    continue
-                _emit(issues, emitted, "MERGE_MISSING_ROW", _make_issue(
-                    "MERGE_MISSING_ROW",
-                    "该显示键的投影签名在结果中缺少 %d 行" % n,
-                    display, n, _sources_from_rows(exp_sources.get(sig, {})),
-                    None, exp_raw.get(sig, {}), {}), max_examples)
-            for sig, n in xi:
-                if n <= 0:
-                    continue
-                _emit(issues, emitted, "MERGE_EXTRA_ROW", _make_issue(
-                    "MERGE_EXTRA_ROW",
-                    "该显示键的投影签名在结果中多出 %d 行" % n,
-                    display, n, {},
-                    _evidence(act_rep[sig]) if sig in act_rep else None,
-                    {}, act_raw.get(sig, {})), max_examples)
+            value_changes += changes
+
+            def room(code):
+                return emitted.get(code, 0) < max_examples
+
+            if not max_examples:
+                continue
+            extras = sorted(excess.items())
+            if changes and room("MERGE_VALUE_MISMATCH"):
+                deficits = model.deficits(actual)
+                extras_iter = iter(extras)
+                msig, need = next(deficits)
+                xsig, over = next(extras_iter)
+                while room("MERGE_VALUE_MISMATCH"):
+                    take = min(need, over)
+                    sources_ev, expected_values = model.evidence(msig)
+                    _emit(issues, emitted, "MERGE_VALUE_MISMATCH", _make_issue(
+                        "MERGE_VALUE_MISMATCH", "该显示键下投影值与源不一致，配对 %d 行" % take,
+                        display, take, sources_ev, _evidence(actual_reps[xsig]),
+                        expected_values, actual_values[xsig]), max_examples)
+                    need -= take
+                    over -= take
+                    if not room("MERGE_VALUE_MISMATCH"):
+                        break
+                    if not over:
+                        xsig, over = next(extras_iter, (None, 0))
+                        if not over:
+                            break
+                    if not need:
+                        msig, need = next(deficits, (None, 0))
+                        if not need:
+                            break
+            if missing_total > changes and room("MERGE_MISSING_ROW"):
+                for sig, n in _after_offset(model.deficits(actual), changes):
+                    sources_ev, expected_values = model.evidence(sig)
+                    _emit(issues, emitted, "MERGE_MISSING_ROW", _make_issue(
+                        "MERGE_MISSING_ROW", "该显示键的投影签名在结果中缺少 %d 行" % n,
+                        display, n, sources_ev, None, expected_values, {}), max_examples)
+                    if not room("MERGE_MISSING_ROW"):
+                        break
+            if extra_total > changes and room("MERGE_EXTRA_ROW"):
+                for sig, n in _after_offset(extras, changes):
+                    _emit(issues, emitted, "MERGE_EXTRA_ROW", _make_issue(
+                        "MERGE_EXTRA_ROW", "该显示键的投影签名在结果中多出 %d 行" % n,
+                        display, n, {}, _evidence(actual_reps[sig]),
+                        {}, actual_values[sig]), max_examples)
+                    if not room("MERGE_EXTRA_ROW"):
+                        break
 
     # 未知键风险：计入 risk_counts，按风险码汇总为风险 issue（限量），
     # 不计入确定差异。

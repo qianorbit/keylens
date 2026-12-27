@@ -36,3 +36,20 @@ htmlcov/
 *.bak
 .tmp/
 tmp/
+
+# Private customer workbooks, local reports, and credentials
+/data/
+/reports/
+*.xlsx
+*.xlsm
+*.xls
+!examples/orders.xlsx
+!examples/products.xlsx
+.env
+.env.*
+!.env.example
+/.sawn-gh-auth/
+.DS_Store
+Thumbs.db
+/.idea/
+/.vscode/

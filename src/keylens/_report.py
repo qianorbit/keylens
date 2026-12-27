@@ -375,18 +375,24 @@ def audit(left, right, *, key, left_sheet=0, right_sheet=0, max_examples=20):
                         f"左表出现 {left_freq} 次、右表出现 {right_freq} 次，左表视角多出 {left_freq * (right_freq - 1)} 行",
                     )
 
-    # 4) 空键意外匹配：某模式下分组 ID 0 同时出现在左右两侧
+    # One representative matching null-containing key per import mode. Composite
+    # groups retain their other components: (null, A) cannot match (null, B).
     for mode_name, group_ids in modes.items():
-        left_nulls = group_ids[:nleft]
-        right_nulls = group_ids[nleft:]
-        if 0 in left_nulls and 0 in right_nulls:
-            left_index = left_nulls.index(0)
-            right_index = nleft + right_nulls.index(0)
-            _save_risk(
-                issues, risk_counts, risk_saved, max_examples,
-                "NULL_MATCH", [mode_name], _side(cells[left_index]), _side(cells[right_index]),
-                _RISK_TEXT["NULL_MATCH"],
-            )
+        if not summary["modes"][mode_name]["null_matches"]:
+            continue
+        left_nulls = {}
+        for i, gid in enumerate(group_ids):
+            if gid != 0 and mode_name not in cells[i].get("_null_modes", ()):
+                continue
+            if i < nleft:
+                left_nulls.setdefault(gid, i)
+            elif gid in left_nulls:
+                _save_risk(
+                    issues, risk_counts, risk_saved, max_examples, "NULL_MATCH",
+                    [mode_name], _side(cells[left_nulls[gid]]), _side(cells[i]),
+                    _RISK_TEXT["NULL_MATCH"],
+                )
+                break
 
     summary["risk_counts"] = risk_counts
     summary["errors"] = errors

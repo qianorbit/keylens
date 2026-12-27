@@ -6,10 +6,11 @@ cells  : one dict per KEY cell, left file first then right, each ascending sourc
 nleft  : number of kept left rows.
 modes  : {default:[...], str:[...]} for each usable mode; cross-table group ids in cells
          order; 0 always means a pandas null, positive ints group equivalent keys shared
-         across the two files; original value types are preserved.
+         across the two files; original value types are preserved. Composite nulls group
+  by the complete tuple; their evidence flags the modes with a missing component.
 errors : mode name -> error string for modes whose pandas parse/merge failed.
 
-Contract (local .xlsx, first row = header, one same-named key column):
+Contract (local .xlsx, first row = header, one or more same-named key columns):
 * left_sheet/right_sheet: a sheet name (str) or a 0-based sheet index (int).
 * Excel rows align to pandas rows BEFORE filtering: with header=0 the data row at pandas
   index i is Excel row i+2. All-empty rows are dropped; rows whose key cell is empty but
@@ -29,7 +30,7 @@ Errors:
 
 kind is one of blank/text/number/unknown (every unknown cell carries a risk):
 * blank   empty cell (None or "").
-* text    a string cell; digits keeps the text verbatim.
+* text    a string cell without a text-changing format; digits keeps the text verbatim.
 * number  a non-negative, integer-valued number with <=15 significant digits and a
           General or pure-zero-mask format; digits is the decimal integer string and
           width the length of the pure-zero mask (0 for General).
@@ -46,9 +47,11 @@ import datetime as _dt
 import json
 import math
 import os
+from functools import lru_cache
 
 import pandas as pd
 from openpyxl import load_workbook
+from openpyxl.cell.cell import MergedCell
 
 __all__ = ["read_inputs"]
 
@@ -66,7 +69,7 @@ def _is_blank(value) -> bool:
 
 def _json_safe(value):
     """Convert a pandas/openpyxl value to a strict-JSON-safe Python value."""
-    if value is None:
+    if value is None or value is pd.NaT or value is pd.NA:
         return None
     if isinstance(value, bool):
         return value
@@ -96,6 +99,39 @@ def _sig_digits(value) -> int:
     return len(str(abs(int(value))))
 
 
+@lru_cache(maxsize=256)
+def _text_format_preserves_key(fmt):
+    """Hidden/custom text sections aren't raw display keys (Excel number formats).
+
+    Do not split quoted/escaped semicolons or treat escaped @ as a placeholder.
+    Unknown text decorations are deliberately sent for review, not rendered.
+    """
+    if not fmt or fmt in ("General", "@"):
+        return True
+    parts = [""]
+    quoted = False
+    escaped = False
+    for char in fmt:
+        if escaped:
+            parts[-1] += "~"  # literal; not a separator/placeholder
+            escaped = False
+        elif not quoted and char in ("\\", "_", "*"):
+            parts[-1] += "~"
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+            parts[-1] += "~"
+        elif char == ";" and not quoted:
+            parts.append("")
+        else:
+            parts[-1] += "~" if quoted else char
+    if quoted or escaped or len(parts) > 4:
+        return False
+    if len(parts) == 4 or any("@" in part for part in parts):
+        return parts[-1] == "@" and not any("@" in p for p in parts[:-1])
+    return True
+
+
 def _classify(value, data_type, number_format, in_merged):
     """Return (kind, digits, width, risk); kind unknown always carries a risk."""
     if in_merged:
@@ -111,6 +147,8 @@ def _classify(value, data_type, number_format, in_merged):
     if isinstance(value, bool):
         return "unknown", "", 0, "UNSUPPORTED_FORMAT"
     if isinstance(value, str):
+        if not _text_format_preserves_key(number_format):
+            return "unknown", "", 0, "UNSUPPORTED_FORMAT"
         return "text", value, 0, None
     if isinstance(value, (int, float)):
         integer_valued = isinstance(value, int) or (isinstance(value, float) and value.is_integer())
@@ -148,6 +186,53 @@ def _resolve_sheet(wb, sheet, fname):
     raise ValueError("sheet must be a str name or an int index, got %s in %s" % (type(sheet).__name__, fname))
 
 
+def _sheet_layout(ws):
+    """Scan populated cells, not the potentially enormous formatted rectangle.
+
+    A normal openpyxl worksheet is already stored as a sparse mapping; unlike
+    iter_rows(), visiting that mapping does not instantiate cells for each hole.
+    Do this before asking ws.cell() for any missing key or projected column.
+    """
+    headers, rows = {}, set()
+    for (r, c), cell in ws._cells.items():
+        if not _is_blank(cell.value):
+            if r == 1:
+                headers[c] = cell.value
+            else:
+                rows.add(r)
+    header = [headers.get(c) for c in range(1, max(headers, default=0) + 1)]
+    anchors = {(rng.min_row, rng.min_col) for rng in ws.merged_cells.ranges}
+    return header, sorted(rows), anchors
+
+
+def _key_row(ws, r, key_cols, header, merged_anchors, fname):
+    parts = []
+    for col in key_cols:
+        cell = ws.cell(r, col)
+        merged = isinstance(cell, MergedCell) or (r, col) in merged_anchors
+        kind, digits, width, risk = _classify(cell.value, cell.data_type,
+                                              cell.number_format, merged)
+        parts.append({
+            "column": str(header[col - 1]), "coordinate": cell.coordinate,
+            "value": _json_safe(cell.value), "kind": kind, "digits": digits,
+            "width": width, "risk": risk, "data_type": cell.data_type,
+            "number_format": cell.number_format,
+        })
+    first = parts[0]
+    record = {k: v for k, v in first.items() if k != "column"}
+    record.update(file=fname, sheet=ws.title, components=parts)
+    if len(parts) > 1:
+        kinds = {p["kind"] for p in parts}
+        kind = "unknown" if "unknown" in kinds else "blank" if "blank" in kinds else "text"
+        shown = [p["digits"].zfill(p["width"]) if p["kind"] == "number"
+                 else p["digits"] if p["kind"] == "text" else None for p in parts]
+        value = json.dumps(shown, ensure_ascii=False, separators=(",", ":"))
+        record.update(kind=kind, risk=next((p["risk"] for p in parts if p["risk"]), None),
+                      coordinate="+".join(p["coordinate"] for p in parts), value=value,
+                      digits=value if kind == "text" else "", width=0)
+    return record
+
+
 def _read_evidence(path, sheet, key):
     """openpyxl evidence pass. Returns {cells, kept_rows, last_nonempty}; raises ValueError."""
     fname = os.path.basename(str(path))
@@ -159,7 +244,7 @@ def _read_evidence(path, sheet, key):
         raise ValueError("cannot open %s as an .xlsx workbook: %s: %s" % (fname, type(exc).__name__, exc)) from exc
     try:
         ws = _resolve_sheet(wb, sheet, fname)
-        header = [c.value for c in ws[1]] if ws.max_row >= 1 else []
+        header, kept_rows, anchors = _sheet_layout(ws)
         keys = key if isinstance(key, (tuple, list)) else (key,)
         key_cols = []
         for name in keys:
@@ -171,84 +256,35 @@ def _read_evidence(path, sheet, key):
                 raise ValueError("header column '%s' is duplicated in sheet '%s' of %s" % (name, ws.title, fname))
             key_cols.append(matches[0])
 
-        last_nonempty = 0
-        empty_rows = set()
-        for row in ws.iter_rows():
-            r = row[0].row
-            if any(not _is_blank(c.value) for c in row):
-                if r > last_nonempty:
-                    last_nonempty = r
-            else:
-                empty_rows.add(r)
-
-        kept_rows = [r for r in range(2, last_nonempty + 1) if r not in empty_rows]
-        merged_ranges = list(ws.merged_cells.ranges)
         cells = []
         for r in kept_rows:
-            component_cells = []
-            for key_col in key_cols:
-                part = ws.cell(row=r, column=key_col)
-                part_coord = part.coordinate
-                part_merged = any(part_coord in rng for rng in merged_ranges)
-                pkind, pdigits, pwidth, prisk = _classify(
-                    part.value, part.data_type, part.number_format, part_merged)
-                component_cells.append({
-                    "column": str(header[key_col - 1]), "coordinate": part_coord,
-                    "value": _json_safe(part.value), "kind": pkind,
-                    "digits": pdigits, "width": pwidth, "risk": prisk,
-                    "data_type": part.data_type, "number_format": part.number_format,
-                })
-            cell = ws.cell(row=r, column=key_cols[0])
-            coord = cell.coordinate if len(key_cols) == 1 else "+".join(p["coordinate"] for p in component_cells)
-            if len(component_cells) == 1:
-                kind, digits, width, risk = (component_cells[0]["kind"],
-                    component_cells[0]["digits"], component_cells[0]["width"],
-                    component_cells[0]["risk"])
-                value = component_cells[0]["value"]
-            else:
-                kinds = [p["kind"] for p in component_cells]
-                kind = "unknown" if "unknown" in kinds else ("blank" if "blank" in kinds else "text")
-                risk = next((p["risk"] for p in component_cells if p["risk"]), None)
-                shown = [p["digits"].zfill(p["width"]) if p["kind"] == "number" and p["width"] else p["digits"] if p["kind"] in ("number", "text") else None for p in component_cells]
-                value = json.dumps(shown, ensure_ascii=False, separators=(",", ":"))
-                digits, width = (value, 0) if kind == "text" else ("", 0)
-            cells.append({
-                "file": fname,
-                "sheet": ws.title,
-                "coordinate": coord,
-                "value": value,
-                "data_type": cell.data_type,
-                "number_format": cell.number_format,
-                "kind": kind,
-                "digits": digits,
-                "width": width,
-                "risk": risk,
-                "components": component_cells,
-                "imported": {m: None for m in MODES},
-            })
-        return {"cells": cells, "kept_rows": kept_rows, "last_nonempty": last_nonempty}
+            record = _key_row(ws, r, key_cols, header, anchors, fname)
+            record["imported"] = {m: None for m in MODES}
+            cells.append(record)
+        return {"cells": cells, "kept_rows": kept_rows, "key_cols": key_cols,
+                "last_nonempty": kept_rows[-1] if kept_rows else 1}
     finally:
         wb.close()
 
 
-def _read_mode_values(path, sheet, key, mode, kept_rows, last_nonempty):
+def _read_mode_values(path, sheet, key, mode, kept_rows, last_nonempty, key_cols):
     """pandas read for one mode. Returns the kept key Series (dtype preserved)."""
     fname = os.path.basename(str(path))
-    if mode == "default":
-        df = pd.read_excel(path, sheet_name=sheet)
-    elif mode == "str":
-        df = pd.read_excel(path, sheet_name=sheet, dtype=str)
-    else:
+    if mode not in MODES:
         raise ValueError("unknown mode '%s'" % mode)
+    # Ignore trailing styles but not actual rows, including those with blank keys.
+    df = pd.read_excel(path, sheet_name=sheet, nrows=last_nonempty - 1,
+                       dtype=str if mode == "str" else None)
     keys = key if isinstance(key, (tuple, list)) else (key,)
-    missing = [name for name in keys if name not in df.columns]
-    if missing:
-        raise ValueError("column(s) %r missing when pandas read %s (mode '%s')" % (missing, fname, mode))
     if len(df) < last_nonempty - 1:
         raise _RowMisalignmentError("row misalignment in %s (mode '%s'): pandas produced %d rows but the sheet uses %d"
                                     % (fname, mode, len(df), last_nonempty - 1))
     kept_idx = [r - 2 for r in kept_rows]
-    return df[list(keys)].iloc[kept_idx].reset_index(drop=True) if len(keys) > 1 else df[keys[0]].iloc[kept_idx].reset_index(drop=True)
+    # Position is resolved against the exact source header, before pandas renaming
+    # (e.g. a numeric Excel header can legally be requested by its string name).
+    frame = df.iloc[kept_idx, [c - 1 for c in key_cols]].reset_index(drop=True)
+    frame.columns = list(keys)
+    return frame if len(keys) > 1 else frame.iloc[:, 0]
 
 
 def _group_ids(left_series, right_series):
@@ -299,11 +335,19 @@ def read_inputs(left, right, key, left_sheet, right_sheet):
             side_values = {}
             for side, path, sheet in sides:
                 side_values[side] = _read_mode_values(path, sheet, key, mode,
-                                                      info[side]["kept_rows"], info[side]["last_nonempty"])
+                                                      info[side]["kept_rows"], info[side]["last_nonempty"],
+                                                      info[side]["key_cols"])
             for side, _p, _s in sides:
                 vals = side_values[side]
-                for i, row in enumerate(info[side]["kept_rows"]):
-                    info[side]["cells"][i]["imported"][mode] = _json_safe(vals.iloc[i])
+                rows = info[side]["cells"]
+                if isinstance(vals, pd.DataFrame):
+                    for cell, parts in zip(rows, vals.itertuples(index=False, name=None)):
+                        cell["imported"][mode] = [_json_safe(v) for v in parts]
+                        if any(pd.isna(v) for v in parts):
+                            cell.setdefault("_null_modes", []).append(mode)
+                else:
+                    for cell, value in zip(rows, vals):
+                        cell["imported"][mode] = _json_safe(value)
             modes[mode] = _group_ids(side_values["left"], side_values["right"])
         except _RowMisalignmentError:
             raise

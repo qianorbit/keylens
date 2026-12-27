@@ -4,16 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "keylens"
-version = "0.0.1"
-description = "KeyLens：Excel 导入/合并后的错配与漏配审计（Blood 原生内核 + Python 接口）"
+version = "0.0.2"
+description = "Audit Excel joins for false matches, missed matches, and row-count drift with a native Blood engine."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Proprietary"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSES/blood-0.0.24/*"]
 dependencies = [
     "pandas>=2.2.3,<3",
     "openpyxl>=3.1.5,<4",
+    "defusedxml>=0.7.1,<1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/qianorbit/keylens#readme"
+Source = "https://github.com/qianorbit/keylens"
+Issues = "https://github.com/qianorbit/keylens/issues"
+Releases = "https://github.com/qianorbit/keylens/releases"
+
+[project.scripts]
+keylens = "keylens.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/keylens"]
@@ -29,7 +39,9 @@ include = [
     "examples/*.xlsx",
     "src/keylens/*.py",
     "README.md",
+    "docs/*.md",
     "LICENSE",
+    "LICENSES/blood-0.0.24/*",
     "hatch_build.py",
     "pyproject.toml",
     ".github/workflows/*.yml",

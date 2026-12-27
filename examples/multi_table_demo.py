@@ -248,8 +248,8 @@ def main():
         import keylens  # noqa: F401
     except ImportError:
         print("未检测到 keylens：请先安装后重跑，例如")
-        print("  pip install keylens-0.2.0-*-linux_aarch64.whl")
-        print("或源码构建（需 Blood 0.0.22 与 clang 18）。")
+        print("  https://github.com/qianorbit/keylens/releases")
+        print("已取得授权的用户可安装对应平台的发布 wheel，或按当前 README 使用 Blood 0.0.24 源码构建。")
         return 1
     with tempfile.TemporaryDirectory(prefix="keylens-multitable-") as tmp:
         out_dir = Path(tmp)
